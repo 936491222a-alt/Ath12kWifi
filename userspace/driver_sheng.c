@@ -621,6 +621,7 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
       forced_memzero(driver->pending_m1, sizeof(driver->pending_m1));
       os_memset(driver->pending_m1_src, 0, sizeof(driver->pending_m1_src));
       sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_OK);
+      if (driver->port_authorized) (void)sheng_port(driver, 0);
       break;
     }
     if (!pmk || pmk_len != 32) {

@@ -55,6 +55,7 @@ static bool join_waiting;
 static u64 eap_deadline;
 static bool eap_waiting;
 static bool external_eap_active;
+static bool external_eap_pmk_valid;
 static unsigned external_eap_frames_seen;
 enum {
   NW_PMK_NONE = 0,
@@ -68,6 +69,8 @@ static u8 pending_pmk_bssid[ETH_ALEN];
 static unsigned pending_pmk_epoch;
 static uint64_t pending_pmk_rev;
 static uint64_t pmk_rev_seq;
+static uint64_t pmk_auth_gen;
+static uint64_t pending_auth_pmk_gen;
 static u64 pending_pmk_sent_ms;
 static u8 pending_pmk_state;
 static u8 pending_pmk_retries;
@@ -375,6 +378,12 @@ static bool pmk_state_valid_locked(void) {
          (status.state == NW_STA_KEYS || status.state == NW_STA_UP) &&
          is_valid_ether_addr(status.bssid);
 }
+static bool pmk_port_auth_allowed_locked(void) {
+  return !external_eap_active ||
+         (external_eap_pmk_valid &&
+          pending_pmk_state != NW_PMK_CLEAR_QUEUED &&
+          pending_pmk_state != NW_PMK_CLEAR_INFLIGHT);
+}
 void nw_mainline_note_external_eap_frame(void) {
   lx_shared_spin_lock(&boundary_lock);
   if (external_eap_active && status.state >= NW_STA_ASSOC && external_eap_frames_seen < U32_MAX)
@@ -393,10 +402,12 @@ int nw_mainline_can_authorize_port(const uint8_t *bssid, unsigned *epoch_out) {
   if (!stopping && !radio.pending && !teardown_active &&
       ui.operation != NW_CONTROL_JOIN_REQUEST &&
       ui.operation != NW_CONTROL_DISCONNECT_REQUEST &&
+      pmk_port_auth_allowed_locked() &&
       is_valid_ether_addr(status.bssid) &&
       ether_addr_equal(status.bssid, bssid)) {
     if (status.state == NW_STA_KEYS) {
       rc = 1;
+      pending_auth_pmk_gen = pmk_auth_gen;
       if (epoch_out) *epoch_out = epoch;
     } else if (status.state == NW_STA_UP) {
       rc = 2;
@@ -411,6 +422,8 @@ int nw_mainline_port_epoch_matches(const uint8_t *bssid, unsigned expected_epoch
   int ok = !stopping && !radio.pending && !teardown_active &&
            ui.operation != NW_CONTROL_JOIN_REQUEST &&
            ui.operation != NW_CONTROL_DISCONNECT_REQUEST &&
+           pmk_port_auth_allowed_locked() &&
+           (!external_eap_active || pmk_auth_gen == pending_auth_pmk_gen) &&
            status.state == NW_STA_KEYS &&
            epoch == expected_epoch &&
            is_valid_ether_addr(status.bssid) &&
@@ -443,6 +456,8 @@ static void clear_connection(unsigned state) {
   external_eap_frames_seen = 0;
   if (state <= NW_STA_IDLE || state == NW_STA_OFF) {
     __atomic_store_n(&external_eap_active, false, __ATOMIC_RELEASE);
+    external_eap_pmk_valid = false;
+    pending_auth_pmk_gen = 0;
     clear_pending_pmk_locked();
   }
 }
@@ -498,6 +513,8 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     }
     status.state = NW_STA_KEYS;
     external_eap_frames_seen = 0;
+    external_eap_pmk_valid = false;
+    pending_auth_pmk_gen = 0;
     clear_pending_pmk_locked();
     const void *address = nw_control_get(view, NW_CONTROL_ATTR_BSSID, &length);
     if (address && length == ETH_ALEN) memcpy(status.bssid, address, ETH_ALEN);
@@ -520,6 +537,11 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   case NW_CONTROL_SET_PORT:
     if (result) {
       if (status.state == NW_STA_KEYS && is_valid_ether_addr(status.bssid)) {
+        if (!pmk_port_auth_allowed_locked()) {
+          lx_shared_spin_unlock(&boundary_lock);
+          lx_log(4, "wifi: ignored stale 802.1X SET_PORT(1) after PMK clear");
+          return;
+        }
         bool was_ext_eap = external_eap_active;
         join_waiting = false;
         eap_waiting = false;
@@ -575,8 +597,17 @@ static void event(unsigned operation, int result, const struct nw_control_view *
         matched = true;
         if (result == NW_CONTROL_OK) {
           clear_pending_pmk_locked();
-          if (is_clear) cleared = true;
-          else installed = true;
+          if (is_clear) {
+            cleared = true;
+            if (status.state == NW_STA_UP) {
+              queue_disconnect_locked();
+              clear_connection(NW_STA_IDLE); status.result = NW_RES_FAILED; epoch++;
+              sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
+              aborted = true;
+            }
+          } else {
+            installed = true;
+          }
         } else if (result == NW_CONTROL_STALE || pending_pmk_retries >= NW_PMK_SEND_MAX_RETRIES) {
           bool notify_loss = status.state == NW_STA_UP || eap_waiting;
           clear_pending_pmk_locked();
@@ -591,8 +622,13 @@ static void event(unsigned operation, int result, const struct nw_control_view *
       }
       lx_shared_spin_unlock(&boundary_lock);
       if (installed) lx_log(6, "wifi: supplicant installed 32-byte PMK (rev=%llu)", (unsigned long long)cookie);
-      else if (cleared) lx_log(6, "wifi: supplicant cleared PMK (rev=%llu)", (unsigned long long)cookie);
-      else if (aborted) {
+      else if (cleared) {
+        lx_log(6, "wifi: supplicant cleared PMK (rev=%llu)", (unsigned long long)cookie);
+        if (aborted) {
+          lx_log(4, "wifi: dropping authorized 802.1X port after PMK clear (rev=%llu)", (unsigned long long)cookie);
+          if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+        }
+      } else if (aborted) {
         lx_log(4, "wifi: supplicant rejected PMK op (rev=%llu status=%d); aborting 802.1X session", (unsigned long long)cookie, result);
         if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
       } else if (requeued) {
@@ -639,6 +675,9 @@ int nw_mainline_init(void) {
   join_waiting = false; join_deadline = 0; wake_count = 0; lead_before = clock_lead(lx_now_ms());
   eap_waiting = false; eap_deadline = 0;
   __atomic_store_n(&external_eap_active, false, __ATOMIC_RELEASE);
+  external_eap_pmk_valid = false;
+  pmk_auth_gen = 0;
+  pending_auth_pmk_gen = 0;
   clear_pending_pmk_locked();
   memset(&p2p_vdevs, 0, sizeof(p2p_vdevs));
   memset(&p2p_coex, 0, sizeof(p2p_coex)); p2p_coex.radio_enabled = true;
@@ -789,11 +828,14 @@ int nw_wifi_set_pmk(const u8 *pmk, size_t length) {
   }
   if (length == 0) {
     memzero_explicit(pending_pmk, sizeof(pending_pmk));
+    external_eap_pmk_valid = false;
     pending_pmk_state = NW_PMK_CLEAR_QUEUED;
   } else {
     memcpy(pending_pmk, pmk, 32);
+    external_eap_pmk_valid = true;
     pending_pmk_state = NW_PMK_QUEUED;
   }
+  pmk_auth_gen++;
   memcpy(pending_pmk_bssid, status.bssid, ETH_ALEN);
   pending_pmk_epoch = epoch;
   pending_pmk_rev = ++pmk_rev_seq;

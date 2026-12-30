@@ -549,7 +549,9 @@ static void *kernel(void *unused)
 {
   (void)unused;
   for (;;) {
-    u8 bytes[8192], reply_bytes[8192]; struct nw_control_view request; struct nw_control_builder reply;
+    u8 bytes[8192], reply_bytes[8192], event_bytes[1024];
+    struct nw_control_view request;
+    struct nw_control_builder reply, b;
     ssize_t length = recv(kernel_fd, bytes, sizeof(bytes), 0);
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) break;
     assert(length > 0 && !nw_control_decode(bytes, length, &request));
@@ -627,7 +629,12 @@ static void *kernel(void *unused)
       }
       break;
     }
-    case NW_CONTROL_SET_OPERSTATE: break;
+    case NW_CONTROL_SET_OPERSTATE: {
+      uint32_t state; assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_OPERSTATE, &state));
+      if ((external_eap_mode || external_eap_clear_mode) && !state && authorized)
+        operstate_zero_post_auth++;
+      break;
+    }
     case NW_CONTROL_DEAUTHENTICATE: break;
     case NW_CONTROL_TX_EAPOL: transmitted(&request); break;
     case NW_CONTROL_REPORT_RESULT: {
@@ -673,7 +680,6 @@ static void *kernel(void *unused)
     default: assert(!"unexpected driver request");
     }
     send_packet(&reply);
-    struct nw_control_builder b; u8 event_bytes[1024];
     switch (operation) {
     case NW_CONTROL_INFO:
       generation++;
@@ -752,22 +758,18 @@ static void *kernel(void *unused)
     }
     case NW_CONTROL_SET_OPERSTATE: {
       uint32_t state; assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_OPERSTATE, &state));
-      if ((external_eap_mode || external_eap_clear_mode) && !state) {
-        if (!authorized) {
-          unsigned n = ++operstate_zero_pre_auth;
-          if (n == 1) {
-            if (external_eap_mode) {
-              /* Pre-PMK M1 is cached, then SET_PMK(eap_pmk1, cookie=1) releases 4-way handshake. */
-              message1();
-            }
-            event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SET_PMK);
-            assert(!nw_control_put(&b, NW_CONTROL_ATTR_KEY, eap_pmk1, sizeof(eap_pmk1)));
-            assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap, sizeof(ap)));
-            assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, 1));
-            send_packet(&b);
+      if ((external_eap_mode || external_eap_clear_mode) && !state && !authorized) {
+        unsigned n = ++operstate_zero_pre_auth;
+        if (n == 1) {
+          if (external_eap_mode) {
+            /* Pre-PMK M1 is cached, then SET_PMK(eap_pmk1, cookie=1) releases 4-way handshake. */
+            message1();
           }
-        } else {
-          operstate_zero_post_auth++;
+          event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SET_PMK);
+          assert(!nw_control_put(&b, NW_CONTROL_ATTR_KEY, eap_pmk1, sizeof(eap_pmk1)));
+          assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap, sizeof(ap)));
+          assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, 1));
+          send_packet(&b);
         }
       }
       if (state && !wpa1_mode && m4_seen == 1) {
