@@ -18,10 +18,13 @@ int nw_cfg80211_interface_closed(void);
 int nw_cfg80211_set_power(int enabled);
 int nw_cfg80211_event_begin(struct nw_control_builder *builder, void *bytes, size_t size, unsigned operation, int status);
 int nw_cfg80211_event_send(struct nw_control_builder *builder);
+int nw_cfg80211_event_send_checked(struct nw_control_builder *builder, int (*allow)(void *context), void *context);
 /* Consumes the start mark of the last scan started by cfg80211_scan(): whether a BSS was added or refreshed after that point. */
 int nw_cfg80211_scan_cache_updated(struct net_device *dev, int success);
 void nw_cfg80211_scan_cache_discard(void);
 int nw_cfg80211_tx_external_eapol(const uint8_t *destination, const void *payload, size_t length, int no_encrypt);
+int nw_cfg80211_tx_external_eapol_checked(const uint8_t *destination, const void *payload, size_t length, int no_encrypt,
+                                          int (*allow)(void *context, int *no_encrypt_out), void *context);
 void nw_mainline_note_external_eap_frame(void);
 int nw_mainline_can_authorize_port(const uint8_t *bssid, uint64_t pmk_cookie, unsigned *epoch_out);
 int nw_mainline_port_epoch_matches(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch);

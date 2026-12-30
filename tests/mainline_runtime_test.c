@@ -2129,6 +2129,14 @@ static void awdl_hwdp_ba_session_regression(void) {
   nw_awdl_bridge_register_hw_dp(NULL, NULL);
 }
 
+static int revoke_pmk_in_reader(void *context, size_t offset, void *target, size_t length) {
+  assert(context == ethernet && offset <= sizeof(ethernet) && length <= sizeof(ethernet) - offset);
+  reads++;
+  memcpy(target, ethernet + offset, length);
+  assert(!nw_wifi_set_pmk(NULL, 0));
+  return 0;
+}
+
 static void external_eap_operstate_and_pmk_clear_regression(void) {
   const struct nw_wifi_events callbacks = { .connect_done = joined, .link_lost = lost_link };
   nw_wifi_set_events(&callbacks);
@@ -2938,6 +2946,99 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
     nw_wifi_power(0); nw_mainline_run();
     assert(!forced_disconnect_pending && !netif_running(pdev));
     nw_wifi_power(1); nw_mainline_run();
+    assert(netif_running(pdev));
+  }
+
+  /* R12 P2-02: post-dequeue TX revocation (PMK clear inside item.reader()) MUST drop packet before dev_queue_xmit. */
+  {
+    assert(!nw_wifi_control_attach(&session));
+    assert(!nw_control_begin(&info, info_bytes, sizeof(info_bytes), NW_CONTROL_REQUEST, NW_CONTROL_INFO, 1, session, 0, 0));
+    assert(!nw_wifi_control_receive(session, info.length, copy_message, info_bytes));
+    nw_wifi_control_poll(); lx_pump();
+    assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
+    nw_mainline_run();
+    assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+    assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+    assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+    assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+    assert(!nw_control_decode(bytes, b.length, &view));
+    event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+    nw_mainline_note_external_eap_frame();
+    assert(!nw_wifi_set_pmk(pmk1, 32));
+    nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+    assert(!nw_control_decode(last_set_pmk, last_set_pmk_length, &view));
+    uint64_t rev_deq = 0; assert(!nw_control_get_u64(&view, NW_CONTROL_ATTR_COOKIE, &rev_deq));
+    assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 35, session, 1, 0));
+    assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK));
+    assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_deq));
+    assert(!nw_control_decode(bytes, b.length, &view));
+    event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_OK, &view);
+    assert(nw_mainline_can_authorize_port(bssid, rev_deq, &auth_epoch) == 1);
+    assert(nw_mainline_commit_port_auth(bssid, rev_deq, auth_epoch) == 1);
+    assert(!nw_wifi_tx_packet(ethernet, 60, revoke_pmk_in_reader, release_packet));
+    unsigned txf_deq = tx_frames, rel_deq = releases, reads_deq = reads;
+    transmit();
+    assert(reads == reads_deq + 1u && tx_frames == txf_deq && releases == rel_deq + 1u);
+    nw_mainline_run();
+    nw_wifi_disconnect(); nw_mainline_run();
+    nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump();
+  }
+
+  /* R12 P1-01 & P2-03: normal close_obligation_pending on -ENOTCONN + ready() join_waiting precedence. */
+  {
+    struct net_device *pdev = nw_cfg80211_primary();
+    assert(!nw_wifi_control_attach(&session));
+    assert(!nw_control_begin(&info, info_bytes, sizeof(info_bytes), NW_CONTROL_REQUEST, NW_CONTROL_INFO, 2, session, 0, 0));
+    assert(!nw_wifi_control_receive(session, info.length, copy_message, info_bytes));
+    nw_wifi_control_poll(); lx_pump();
+    assert(!nw_wifi_connect(ssid, sizeof(ssid) - 1, bssid, NULL, 0));
+    nw_mainline_run();
+    assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+    assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+    assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+    assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+    assert(!nw_control_decode(bytes, b.length, &view));
+    event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+    assert(nw_mainline_can_authorize_port(bssid, 0, &auth_epoch) == 1);
+    assert(nw_mainline_commit_port_auth(bssid, 0, auth_epoch) == 1);
+    assert(status.state == NW_STA_UP && !forced_disconnect_pending && !close_obligation_pending);
+    nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump();
+    rtnl_lock(); assert(!dev_open(pdev, NULL)); rtnl_unlock();
+    assert(netif_running(pdev) && !nw_cfg80211_interface_closed());
+    nw_wifi_disconnect();
+    assert(close_obligation_pending && !forced_disconnect_pending && !power_close_pending);
+    nw_mainline_run();
+    assert(close_obligation_pending && ui.operation == NW_CONTROL_DISCONNECT_REQUEST && netif_running(pdev));
+    nw_wifi_power(0); nw_mainline_run();
+    assert(!close_obligation_pending && !netif_running(pdev));
+    nw_wifi_power(1); nw_mainline_run();
+    assert(netif_running(pdev));
+
+    /* R12 P2-03: ready() re-registration checks join_waiting before external_eap_active. */
+    assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
+    unsigned comp_before = join_completions, loss_before = link_losses;
+    ready(pdev);
+    assert(join_completions == comp_before + 1u && join_result == NW_RES_FAILED && link_losses == loss_before);
+
+    /* Cleanly re-authorize once so port_teardown_rx_blocked returns false for subsequent tests. */
+    assert(!nw_wifi_control_attach(&session));
+    assert(!nw_control_begin(&info, info_bytes, sizeof(info_bytes), NW_CONTROL_REQUEST, NW_CONTROL_INFO, 3, session, 0, 0));
+    assert(!nw_wifi_control_receive(session, info.length, copy_message, info_bytes));
+    nw_wifi_control_poll(); lx_pump();
+    assert(!nw_wifi_connect(ssid, sizeof(ssid) - 1, bssid, NULL, 0));
+    nw_mainline_run();
+    assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+    assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+    assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+    assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+    assert(!nw_control_decode(bytes, b.length, &view));
+    event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+    assert(nw_mainline_can_authorize_port(bssid, 0, &auth_epoch) == 1);
+    assert(nw_mainline_commit_port_auth(bssid, 0, auth_epoch) == 1);
+    assert(!__atomic_load_n(&port_teardown_rx_blocked, __ATOMIC_ACQUIRE));
+    nw_wifi_disconnect(); nw_mainline_run();
+    nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump();
+    nw_wifi_power(0); nw_mainline_run(); nw_wifi_power(1); nw_mainline_run();
     assert(netif_running(pdev));
   }
 }

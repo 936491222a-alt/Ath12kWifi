@@ -48,12 +48,16 @@ struct net_device *nw_cfg80211_primary(void) { return primary; }
 int nw_cfg80211_event_begin(struct nw_control_builder *b, void *bytes, size_t size, unsigned operation, int status) {
   return nw_control_begin(b, bytes, size, NW_CONTROL_EVENT, operation, 0, owner, generation, status);
 }
-int nw_cfg80211_event_send(struct nw_control_builder *builder) {
+int nw_cfg80211_event_send_checked(struct nw_control_builder *builder, int (*allow)(void *context), void *context) {
   struct nw_control_view view;
   if (nw_control_decode(builder->bytes, builder->length, &view)) return -EINVAL;
   if (view.header.session != owner || view.header.generation != generation) return NW_CONTROL_STALE;
   if (observer.event) observer.event(view.header.operation, view.header.status, &view);
-  return owner ? nw_wifi_control_publish(owner, builder->bytes, builder->length) : NW_CONTROL_NOT_READY;
+  return owner ? nw_wifi_control_publish_checked(owner, builder->bytes, builder->length, allow, context)
+               : NW_CONTROL_NOT_READY;
+}
+int nw_cfg80211_event_send(struct nw_control_builder *builder) {
+  return nw_cfg80211_event_send_checked(builder, NULL, NULL);
 }
 static void snapshot_free(void) {
   while (snapshot) { struct bss_snapshot *next = snapshot->next; kfree(snapshot); snapshot = next; }
@@ -513,9 +517,16 @@ int nw_cfg80211_interface_closed(void) {
   return (!primary || !netif_running(primary)) ? 1 : 0;
 }
 int nw_cfg80211_set_power(int enabled) {
-  if (!primary) return -ENODEV;
   nw_cfg80211_scan_cache_discard();
   if (!enabled && observer.before_radio_stop) observer.before_radio_stop();
+  if (!primary) {
+    if (!enabled) {
+      radio_enabled = false;
+      generation++;
+      snapshot_free();
+    }
+    return -ENODEV;
+  }
   if (radio_enabled == !!enabled && (!enabled ? !netif_running(primary) : netif_running(primary))) return 0;
   rtnl_lock();
   if (!enabled) { radio_enabled = false; dev_close(primary); }
@@ -526,6 +537,14 @@ int nw_cfg80211_set_power(int enabled) {
 }
 static void ready(struct work_struct *work) {
   (void)work;
+  if (primary && !radio_enabled && netif_running(primary)) {
+    rtnl_lock();
+    if (primary && !radio_enabled && netif_running(primary)) {
+      dev_close(primary);
+      netif_carrier_off(primary);
+    }
+    rtnl_unlock();
+  }
   if (primary && observer.ready) observer.ready(primary);
 }
 int nl80211_init(void) {
@@ -543,9 +562,15 @@ void nl80211_exit(void) {
 void nl80211_notify_iface(struct cfg80211_registered_device *rdev, struct wireless_dev *wdev, enum nl80211_commands command) {
   (void)rdev;
   if (command == NL80211_CMD_NEW_INTERFACE && !primary && wdev->iftype == NL80211_IFTYPE_STATION && wdev->netdev) {
+    nw_cfg80211_scan_cache_discard();
+    generation++;
+    snapshot_free();
     primary = wdev->netdev; dev_hold(primary); queue_work(system_wq, &ready_work);
   } else if (command == NL80211_CMD_DEL_INTERFACE && primary == wdev->netdev) {
-    cancel_work_sync(&ready_work); dev_put(primary); primary = NULL; sa_query_registered = false; snapshot_free();
+    cancel_work_sync(&ready_work);
+    nw_cfg80211_scan_cache_discard();
+    generation++;
+    dev_put(primary); primary = NULL; sa_query_registered = false; snapshot_free();
   }
 }
 static void simple_event(unsigned operation, int status) {
@@ -633,7 +658,8 @@ void nl80211_send_disconnected(struct cfg80211_registered_device *rdev, struct n
   (void)rdev; (void)ie; (void)length;
   disconnected(dev, dev->ieee80211_ptr->u.client.connected_addr, reason, !from_ap);
 }
-int nw_cfg80211_tx_external_eapol(const uint8_t *destination, const void *payload, size_t length, int no_encrypt) {
+int nw_cfg80211_tx_external_eapol_checked(const uint8_t *destination, const void *payload, size_t length, int no_encrypt,
+                                          int (*allow)(void *context, int *no_encrypt_out), void *context) {
   if (!destination || !is_valid_ether_addr(destination) || !payload || length < 4 || length > 4096) return -EINVAL;
   const u8 *eapol = payload;
   const u16 body_len = get_unaligned_be16(eapol + 2);
@@ -652,18 +678,24 @@ int nw_cfg80211_tx_external_eapol(const uint8_t *destination, const void *payloa
   }
   wiphy_lock(&rdev->wiphy);
   int result;
+  int eff_no_encrypt = !!no_encrypt;
   if (!primary->ieee80211_ptr->connected) {
     result = -ENOTCONN;
   } else if (!ether_addr_equal(destination, primary->ieee80211_ptr->u.client.connected_addr)) {
     result = -EINVAL;
+  } else if (allow && !allow(context, &eff_no_encrypt)) {
+    result = -ECANCELED;
   } else {
     u64 cookie = 0;
     result = rdev_tx_control_port(rdev, primary, payload, length, destination,
-                                  cpu_to_be16(ETH_P_PAE), !!no_encrypt, -1, &cookie);
+                                  cpu_to_be16(ETH_P_PAE), eff_no_encrypt, -1, &cookie);
   }
   wiphy_unlock(&rdev->wiphy);
   rtnl_unlock();
   return result;
+}
+int nw_cfg80211_tx_external_eapol(const uint8_t *destination, const void *payload, size_t length, int no_encrypt) {
+  return nw_cfg80211_tx_external_eapol_checked(destination, payload, length, no_encrypt, NULL, NULL);
 }
 bool cfg80211_rx_control_port(struct net_device *dev, struct sk_buff *skb, bool unencrypted, int link_id) {
   if (dev != primary || !owner || link_id >= 0 || !skb_mac_header_was_set(skb) ||

@@ -176,12 +176,44 @@ void nw_wifi_control_writable(uint64_t session) {
   if (client && client->session == session) { writable_epoch++; tx_ready = true; }
   lx_shared_spin_unlock(&control_lock); wake_worker();
 }
-int nw_wifi_control_publish(uint64_t session, const void *bytes, size_t length) {
+int nw_wifi_control_publish_checked(uint64_t session, const void *bytes, size_t length,
+                                    int (*allow)(void *context), void *context) {
   struct nw_control_view view;
-  if (nw_control_decode(bytes, length, &view) || view.header.kind != NW_CONTROL_EVENT || view.header.session != session) return NW_CONTROL_INVALID;
-  struct control_item *item = new_message(ITEM_SEND, session, length); if (!item) return NW_CONTROL_NO_MEMORY;
+  if (nw_control_decode(bytes, length, &view) || view.header.kind != NW_CONTROL_EVENT || view.header.session != session)
+    return NW_CONTROL_INVALID;
+  struct control_item *item = new_message(ITEM_SEND, session, length);
+  if (!item) return NW_CONTROL_NO_MEMORY;
   memcpy(item_bytes(item), bytes, length); item->length = length;
-  lx_shared_spin_lock(&control_lock); stats.events++; lx_shared_spin_unlock(&control_lock); return enqueue_send(item);
+  lx_shared_spin_lock(&control_lock);
+  if (!bound || !client || client->session != session) {
+    lx_shared_spin_unlock(&control_lock);
+    release_message(item);
+    return NW_CONTROL_NOT_READY;
+  }
+  if (stats.tx_items >= ITEM_LIMIT || item->capacity > TX_LIMIT - stats.tx_bytes) {
+    stats.events++;
+    stats.tx_full++;
+    detach_locked(session);
+    lx_shared_spin_unlock(&control_lock);
+    release_message(item);
+    wake_worker();
+    return NW_CONTROL_NO_MEMORY;
+  }
+  if (allow && !allow(context)) {
+    lx_shared_spin_unlock(&control_lock);
+    release_message(item);
+    return -ECANCELED;
+  }
+  stats.events++;
+  push(&tx_head, &tx_tail, item);
+  stats.tx_items++;
+  stats.tx_bytes += item->capacity;
+  lx_shared_spin_unlock(&control_lock);
+  wake_worker();
+  return NW_CONTROL_OK;
+}
+int nw_wifi_control_publish(uint64_t session, const void *bytes, size_t length) {
+  return nw_wifi_control_publish_checked(session, bytes, length, NULL, NULL);
 }
 int nw_wifi_control_pending(void) {
   lx_shared_spin_lock(&control_lock); int pending = rx_head != NULL || (tx_head && (tx_ready || !client || tx_head->session != client->session));

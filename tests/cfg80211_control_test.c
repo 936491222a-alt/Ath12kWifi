@@ -399,7 +399,28 @@ int main(void) {
   assert(!nw_cfg80211_set_power(1) && opens == 3 && netif_running(dev));
   nw_wifi_control_detach(socket_owner); nw_wifi_control_poll(); lx_pump(); assert(!owner && stops == 3 && unregistrations == 1);
   nl80211_notify_iface(rdev, &wdev, NL80211_CMD_DEL_INTERFACE);
+  uint64_t stale_gen = generation;
   assert(!nw_cfg80211_primary() && nw_cfg80211_set_power(0) == -ENODEV && nw_cfg80211_interface_closed() == 1);
+  assert(generation > stale_gen);
+  uint64_t post_off_gen = generation;
+  assert(!nw_wifi_control_attach(&socket_owner));
+  nl80211_notify_iface(rdev, &wdev, NL80211_CMD_NEW_INTERFACE);
+  lx_pump();
+  assert(nw_cfg80211_primary() == dev && generation > post_off_gen && !netif_running(dev));
+  /* Re-registered primary interface stays down when radio_enabled is false (INFO must NOT open it). */
+  begin(NW_CONTROL_INFO);
+  assert(exchange() == NW_CONTROL_OK && opens == 3 && !netif_running(dev));
+  /* Stale generation captured before DEL_INTERFACE / power(0) is rejected after re-registration. */
+  begin(NW_CONTROL_SET_PORT);
+  nw_control_reply_state(&request, stale_gen, 0);
+  nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1);
+  assert(exchange() == NW_CONTROL_STALE);
+  /* Explicit power(1) opens the re-registered interface cleanly. */
+  assert(!nw_cfg80211_set_power(1) && opens == 4 && netif_running(dev));
+  nw_wifi_control_detach(socket_owner); nw_wifi_control_poll(); lx_pump();
+  assert(!owner && stops == 4 && unregistrations == 2);
+  nl80211_notify_iface(rdev, &wdev, NL80211_CMD_DEL_INTERFACE);
+  assert(!nw_cfg80211_primary() && nw_cfg80211_interface_closed() == 1);
   nl80211_exit(); unregister_netdevice(dev); free_netdev(dev); lx_pump();
   for (unsigned i = 0; i < 2; i++) free((void *)bss[i].pub.ies);
   free(rdev); assert(allocations == frees && observed);
