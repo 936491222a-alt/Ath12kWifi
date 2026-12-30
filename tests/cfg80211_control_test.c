@@ -7,7 +7,21 @@
 #include "../src/nw_cfg80211_control.c"
 
 static u64 ticks;
-static unsigned allocations, frees, opens, stops, auths, assocs, keys, ports, eapols, observed;
+static unsigned allocations, frees, opens, stops, auths, assocs, keys, ports, port_revokes, eapols, observed;
+static int stub_external_eap, stub_port_can_auth = 1, stub_port_commit = 1, stub_revoke_rc;
+static unsigned stub_forced_teardowns, stub_eap_frames_noted;
+int nw_wifi_external_eap_active(void) { return stub_external_eap; }
+void nw_mainline_note_external_eap_frame(void) { stub_eap_frames_noted++; }
+int nw_mainline_can_authorize_port(const uint8_t *bssid, unsigned *epoch_out) {
+  (void)bssid;
+  if (epoch_out) *epoch_out = 7;
+  return stub_port_can_auth;
+}
+int nw_mainline_commit_port_auth(const uint8_t *bssid, unsigned expected_epoch) {
+  (void)bssid; (void)expected_epoch;
+  return stub_port_commit;
+}
+void nw_mainline_force_port_teardown(void) { stub_forced_teardowns++; }
 static unsigned reply_sequence;
 static u8 last_reply[8192], last_event[8192]; static size_t reply_length, event_length;
 static u8 ap[ETH_ALEN] = {2,6,7,8,9,10}, mac[ETH_ALEN] = {2,1,2,3,4,5};
@@ -122,8 +136,10 @@ static int add_key(struct wiphy *wiphy, struct net_device *dev, int link, u8 ind
 }
 static int change_station(struct wiphy *wiphy, struct net_device *dev, const u8 *address, struct station_parameters *parameters) {
   (void)wiphy; (void)dev; locked(); assert(ether_addr_equal(address, ap));
-  assert(parameters->listen_interval == -1 && parameters->support_p2p_ps == -1 && parameters->sta_flags_set == BIT(NL80211_STA_FLAG_AUTHORIZED));
-  ports++; return 0;
+  assert(parameters->listen_interval == -1 && parameters->support_p2p_ps == -1 &&
+         parameters->sta_flags_mask == BIT(NL80211_STA_FLAG_AUTHORIZED));
+  if (parameters->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED)) { ports++; return 0; }
+  port_revokes++; return stub_revoke_rc;
 }
 static int tx_port(struct wiphy *wiphy, struct net_device *dev, const void *frame, size_t length,
   const u8 *destination, __be16 protocol, bool no_encrypt, int link, u64 *cookie) {
@@ -276,9 +292,26 @@ int main(void) {
   nw_control_put(&request, NW_CONTROL_ATTR_KEY, tkip_key, 16);
   assert(exchange() == NW_CONTROL_INVALID && keys == 3);
   begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_OK && ports == 1);
+  /* SET_PORT(1) pre-check stale rejection, commit-mismatch rollback, and rollback-failure forced teardown. */
+  stub_port_can_auth = 0;
+  begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1);
+  assert(exchange() == NW_CONTROL_STALE && ports == 1 && port_revokes == 0);
+  stub_port_can_auth = 1; stub_port_commit = 0; stub_revoke_rc = 0;
+  begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1);
+  assert(exchange() == NW_CONTROL_STALE && ports == 2 && port_revokes == 1 && stub_forced_teardowns == 0);
+  stub_revoke_rc = -EIO;
+  begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1);
+  assert(exchange() == NW_CONTROL_STALE && ports == 3 && port_revokes == 2 && stub_forced_teardowns == 1);
+  stub_port_commit = 1; stub_revoke_rc = 0;
+  /* External-EAP TX_EAPOL must allow EAPOL-Key (type 3) and reject EAP-Packet (type 0). */
+  stub_external_eap = 1;
+  begin(NW_CONTROL_TX_EAPOL); nw_control_put(&request, NW_CONTROL_ATTR_BSSID, ap, ETH_ALEN);
+  nw_control_put(&request, NW_CONTROL_ATTR_EAPOL, "\2\0\0\0", 4); nw_control_put_u32(&request, NW_CONTROL_ATTR_ETHERTYPE, ETH_P_PAE);
+  nw_control_put_u32(&request, NW_CONTROL_ATTR_NO_ENCRYPT, 1); assert(exchange() == NW_CONTROL_INVALID && eapols == 0);
   begin(NW_CONTROL_TX_EAPOL); nw_control_put(&request, NW_CONTROL_ATTR_BSSID, ap, ETH_ALEN);
   nw_control_put(&request, NW_CONTROL_ATTR_EAPOL, "\2\3\0\0", 4); nw_control_put_u32(&request, NW_CONTROL_ATTR_ETHERTYPE, ETH_P_PAE);
   nw_control_put_u32(&request, NW_CONTROL_ATTR_NO_ENCRYPT, 1); assert(exchange() == NW_CONTROL_OK && eapols == 1);
+  stub_external_eap = 0;
   begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 0); assert(exchange() == NW_CONTROL_OK && bss_expirations == 1);
   ((struct cfg80211_bss_ies *)bss[1].pub.ies)->data[2] = 'z';
   begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 1); assert(exchange() == NW_CONTROL_OK && bss_expirations == 1);
@@ -315,7 +348,7 @@ int main(void) {
   u64 previous = generation; assert(!nw_cfg80211_begin_attempt() && generation > previous && opens == 2 && stops == 1);
   assert(!__netif_subqueue_stopped(dev, 0) && !netif_carrier_ok(dev));
   begin(NW_CONTROL_SET_PORT); nw_control_reply_state(&request, previous, 0);
-  nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 1);
+  nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 3);
   assert(!nw_cfg80211_set_power(0) && stops == 2 && !netif_running(dev));
   begin(NW_CONTROL_INFO); assert(exchange() == NW_CONTROL_OK && opens == 2 && registrations == 1);
   begin(NW_CONTROL_AUTHENTICATE); bss_attributes(); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTH_TYPE, 0);

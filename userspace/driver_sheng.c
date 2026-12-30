@@ -323,6 +323,12 @@ static int sheng_set_key(void *priv, struct wpa_driver_set_key_params *parameter
 static int sheng_port(void *priv, int authorized)
 {
   struct sheng_driver *driver = priv;
+  /* Match driver_nl80211: skip set_supp_port(0) while not associated, and in
+   * external-EAP mode also skip pre-authorization eapol_sm portEnabled(false)
+   * callbacks so only post-authorization revocation hits the kernel. */
+  if (driver && !authorized &&
+      (is_zero_ether_addr(driver->bssid) || (driver->external_eap && !driver->port_authorized)))
+    return 0;
   int rc = sheng_u32(priv, NW_CONTROL_SET_PORT, NW_CONTROL_ATTR_AUTHORIZED, !!authorized);
   if (driver) {
     if (!rc) driver->port_authorized = !!authorized;

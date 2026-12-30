@@ -487,6 +487,21 @@ static void clear_connection(unsigned state) {
     clear_pending_pmk_locked();
   }
 }
+void nw_mainline_force_port_teardown(void) {
+  lx_shared_spin_lock(&boundary_lock);
+  bool notify_loss = status.state == NW_STA_UP || eap_waiting || external_eap_active;
+  if (status.state >= NW_STA_AUTH) {
+    join_waiting = false;
+    queue_disconnect_locked();
+    clear_connection(NW_STA_IDLE);
+    status.result = NW_RES_FAILED;
+    epoch++;
+    sync_p2p_coex_locked();
+    request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
+  }
+  lx_shared_spin_unlock(&boundary_lock);
+  if (notify_loss && nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE8021X_FAILED);
+}
 static void promote_queued_scan_locked(void) {
   if (queued_scan.operation != NW_CONTROL_SCAN_REQUEST || ui.operation ||
       !radio.enabled || radio.pending || status.state >= NW_STA_AUTH) return;
@@ -572,7 +587,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
           sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
           lx_shared_spin_unlock(&boundary_lock);
           lx_log(4, "wifi: revoked committed 802.1X SET_PORT(1) after PMK gen change");
-          if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+          if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE8021X_FAILED);
           return;
         }
         bool was_ext_eap = external_eap_active;
@@ -590,7 +605,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
           sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
           lx_shared_spin_unlock(&boundary_lock);
           lx_log(4, "wifi: rejected stale 802.1X SET_PORT(1); aborting session fail-closed");
-          if (notify_loss && nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+          if (notify_loss && nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE8021X_FAILED);
           return;
         }
         bool was_ext_eap = external_eap_active;
@@ -677,11 +692,11 @@ static void event(unsigned operation, int result, const struct nw_control_view *
         lx_log(6, "wifi: supplicant cleared PMK (rev=%llu)", (unsigned long long)cookie);
         if (aborted) {
           lx_log(4, "wifi: dropping authorized 802.1X port after PMK clear (rev=%llu)", (unsigned long long)cookie);
-          if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+          if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE8021X_FAILED);
         }
       } else if (aborted) {
         lx_log(4, "wifi: supplicant rejected PMK op (rev=%llu status=%d); aborting 802.1X session", (unsigned long long)cookie, result);
-        if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+        if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE8021X_FAILED);
       } else if (requeued) {
         lx_log(4, "wifi: supplicant NACKed PMK op (rev=%llu status=%d), retrying", (unsigned long long)cookie, result);
       } else if (matched) {
@@ -706,7 +721,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
       sync_p2p_coex_locked();
       lx_shared_spin_unlock(&boundary_lock);
       if (was_eap) {
-        if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+        if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE8021X_FAILED);
       } else if (nw_events.connect_done) {
         nw_events.connect_done(completion);
       }
@@ -1288,7 +1303,7 @@ void nw_mainline_run(void) {
   else if (roc_active) (void)nw_roc_tick(&p2p_roc, lx_now_ms());
   nw_awdl_bridge_step();
   if (timed_out && nw_events.connect_done) nw_events.connect_done(NW_RES_TIMEOUT);
-  if (eap_timed_out && nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+  if (eap_timed_out && nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE8021X_FAILED);
   bool power_pending, power_enabled; unsigned power_revision;
   lx_shared_spin_lock(&boundary_lock); power_pending = radio.pending; power_enabled = radio.enabled; power_revision = radio.revision; lx_shared_spin_unlock(&boundary_lock);
   if (power_pending) {
@@ -1420,7 +1435,7 @@ void nw_mainline_run(void) {
   if (dropped_stale_pmk) lx_log(4, "wifi: dropped stale pending PMK (epoch/state/bssid mismatch)");
   if (ack_timed_out) {
     lx_log(4, "wifi: timed out waiting for supplicant PMK ACK (rev=%llu); aborting 802.1X session", (unsigned long long)pmk_rev);
-    if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+    if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE8021X_FAILED);
   }
   if (have_pmk) {
     const bool is_clear = have_pmk == 2;
@@ -1464,7 +1479,7 @@ void nw_mainline_run(void) {
     } else if (pmk_aborted) {
       lx_log(4, "wifi: failed to enqueue PMK %s to supplicant (rev=%llu err=%d retries=%u); aborting 802.1X session",
              is_clear ? "clear" : "set", (unsigned long long)pmk_rev, send_rc, retries_now);
-      if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+      if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE8021X_FAILED);
     } else if (send_rc != NW_CONTROL_OK) {
       lx_log(4, "wifi: PMK %s enqueue failed (rev=%llu err=%d), retry %u/%u",
              is_clear ? "clear" : "set", (unsigned long long)pmk_rev, send_rc, retries_now, NW_PMK_SEND_MAX_RETRIES);

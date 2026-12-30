@@ -360,9 +360,12 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
       struct station_parameters revoke = { .listen_interval = -1, .support_p2p_ps = -1,
         .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = 0 };
       int revoke_rc = rdev_change_station(rdev, primary, peer, &revoke);
-      if (revoke_rc)
+      if (revoke_rc) {
         lx_log(3, "wifi: SET_PORT(1) rollback revoke failed (%d); forcing local teardown", revoke_rc);
-      if (observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
+        nw_mainline_force_port_teardown();
+      } else if (observer.event) {
+        observer.event(NW_CONTROL_SET_PORT, 0, request);
+      }
       return NW_CONTROL_STALE;
     }
     if (!value) {

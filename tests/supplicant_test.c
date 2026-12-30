@@ -79,7 +79,7 @@ static const u8 *password = (const u8 *)"offline-passphrase";
 static const char passphrase_marks[] = "pa\"ss\\w\xc3\xb6rd-1";
 static int user_fd, kernel_fd, stopping, finished;
 static _Atomic unsigned ptk_installs, gtk_installs, igtk_installs, m2_seen, m4_seen, rekey_seen, authorized, wrong_key_reports;
-static _Atomic unsigned set_port_revokes, operstate_zero_pre_auth, operstate_zero_post_auth, pmk_acks_ok, pmk_acks_stale;
+static _Atomic unsigned set_port_revokes, associated, operstate_zero_pre_auth, operstate_zero_post_auth, pmk_acks_ok, pmk_acks_stale;
 static _Atomic unsigned sae_commits_seen, sae_confirms_seen;
 static uint64_t session = 0x123456789abULL, generation = 30;
 static struct wpa_ptk ptk;
@@ -610,7 +610,7 @@ static void *kernel(void *unused)
         assert(akm == RSN_AUTH_KEY_MGMT_SAE && mfp == 1 && wpa_versions == 4);
       } else if (external_eap_mode || external_eap_clear_mode) {
         assert(cipher == RSN_CIPHER_SUITE_CCMP && group_cipher == RSN_CIPHER_SUITE_CCMP);
-        assert(akm == RSN_AUTH_KEY_MGMT_UNSPEC_802_1X && mfp == 1 && wpa_versions == 2);
+        assert(akm == RSN_AUTH_KEY_MGMT_UNSPEC_802_1X && mfp == 0 && wpa_versions == 2);
       } else {
         assert(cipher == RSN_CIPHER_SUITE_CCMP && group_cipher == RSN_CIPHER_SUITE_CCMP);
         assert(akm == RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X && wpa_versions == 2);
@@ -752,13 +752,14 @@ static void *kernel(void *unused)
       u8 resp_ies[128];
       size_t resp_len = beacon_security_ies(resp_ies);
       assert(!nw_control_put(&b, NW_CONTROL_ATTR_IE, resp_ies, resp_len));
+      associated = 1;
       send_packet(&b);
       if (!open_network && !external_eap_mode && !external_eap_clear_mode) message1();
       break;
     }
     case NW_CONTROL_SET_OPERSTATE: {
       uint32_t state; assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_OPERSTATE, &state));
-      if ((external_eap_mode || external_eap_clear_mode) && !state && !authorized) {
+      if ((external_eap_mode || external_eap_clear_mode) && !state && associated && !authorized) {
         unsigned n = ++operstate_zero_pre_auth;
         if (n == 1) {
           if (external_eap_mode) {

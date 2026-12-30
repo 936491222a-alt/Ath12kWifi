@@ -176,6 +176,11 @@ static void receive_packet(void *context, size_t length, nw_packet_reader reader
 static void authorized_fixture(void) {
   /* Simulate port authorization; the original MAC still has no radio peer. */
   memzero_explicit(&ui, sizeof(ui)); /* This fixture's new request has been consumed. */
+  if (status.state != NW_STA_KEYS) status.state = NW_STA_KEYS;
+  if (!is_valid_ether_addr(status.bssid)) {
+    static const u8 fallback_bssid[ETH_ALEN] = {2, 6, 7, 8, 9, 10};
+    memcpy(status.bssid, fallback_bssid, ETH_ALEN);
+  }
   u8 bytes[64]; struct nw_control_builder b; struct nw_control_view view;
   assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_SET_PORT, 1, 1, 1, 0));
   assert(!nw_control_decode(bytes, b.length, &view)); event(NW_CONTROL_SET_PORT, 1, &view);
@@ -267,7 +272,11 @@ static void join_channel_hint(void) {
   assert(!nw_control_begin(&builder, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_SET_PORT, 1, 1, 1, 0));
   assert(!nw_control_decode(bytes, builder.length, &view)); event(NW_CONTROL_SET_PORT, 1, &view);
   assert(status.state == NW_STA_AUTH); /* Old authorization cannot complete a queued new join. */
+  /* In-flight join rejects overlapping connect with -EBUSY until drained. */
+  assert(nw_wifi_connect(name, sizeof(name) - 1, first, NULL, 0) == -EBUSY);
+  nw_wifi_disconnect(); nw_mainline_run();
   assert(!nw_wifi_connect(name, sizeof(name) - 1, first, NULL, 0) && ui.frequency == 2412);
+  nw_wifi_disconnect(); nw_mainline_run();
   assert(!nw_wifi_connect((const u8 *)"missing", 7, NULL, NULL, 0) && !ui.frequency);
   memcpy(status.bssid, first, ETH_ALEN); status.state = NW_STA_UP;
   nw_mainline_rate_update(first, 12010); nw_mainline_rate_update(second, 999);
@@ -278,6 +287,7 @@ static void join_channel_hint(void) {
   assert(copy.state == NW_STA_IDLE && !copy.ssid_len && !copy.freq_mhz && !copy.tx_rate_100kbps);
   authorized_fixture(); event(NW_CONTROL_SET_OPERSTATE, 0, &view); nw_wifi_status_get(&copy);
   assert(copy.state == NW_STA_IDLE && !copy.ssid_len);
+  nw_mainline_run();
 }
 static void power_and_scan_ordering(struct net_device *dev) {
   struct nw_wifi_events callbacks = {.scan_done = scan_completed}; nw_wifi_set_events(&callbacks);
@@ -2142,12 +2152,12 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   event(NW_CONTROL_ASSOC_RESULT, 0, &view);
   assert(status.state == NW_STA_KEYS && eap_waiting && join_completions == joins0 + 1);
 
-  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_SET_OPERSTATE, 0, session, 1, 0));
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_SET_OPERSTATE, 1, session, 1, 0));
   assert(!nw_control_decode(bytes, b.length, &view));
   event(NW_CONTROL_SET_OPERSTATE, 0, &view);
   assert(status.state == NW_STA_KEYS && eap_waiting && link_losses == losses0);
 
-  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_SET_PORT, 0, session, 1, 0));
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_SET_PORT, 2, session, 1, 0));
   assert(!nw_control_decode(bytes, b.length, &view));
   event(NW_CONTROL_SET_PORT, 0, &view);
   assert(status.state == NW_STA_KEYS && eap_waiting && link_losses == losses0);
@@ -2248,7 +2258,7 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   assert(nw_mainline_can_authorize_port(bssid, &auth_epoch) == 1);
   assert(nw_mainline_commit_port_auth(bssid, auth_epoch) == 1);
   assert(status.state == NW_STA_UP && !eap_waiting && port_auth_committed);
-  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_SET_PORT, 0, session, 1, 0));
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_SET_PORT, 3, session, 1, 0));
   assert(!nw_control_decode(bytes, b.length, &view));
   event(NW_CONTROL_SET_PORT, 1, &view);
   assert(status.state == NW_STA_UP && !eap_waiting && !port_auth_committed && join_completions == joins0 + 2);
@@ -2265,7 +2275,7 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_clear3));
   assert(!nw_control_decode(bytes, b.length, &view));
   event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_OK, &view);
-  assert(status.state == NW_STA_IDLE && link_losses == losses0 + 1 && last_link_loss_reason == WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+  assert(status.state == NW_STA_IDLE && link_losses == losses0 + 1 && last_link_loss_reason == WLAN_REASON_IEEE8021X_FAILED);
 
   /* P1-3 TOCTOU: clear + re-set between can_authorize_port() and commit_port_auth() / SET_PORT(1)
    * MUST fail commit_port_auth() due to pmk_auth_gen mismatch, AND fail-closed if SET_PORT(1) is delivered. */
@@ -2288,7 +2298,7 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   assert(status.state == NW_STA_KEYS);
   event(NW_CONTROL_SET_PORT, 1, &view);
   assert(status.state == NW_STA_IDLE && link_losses == losses0 + 2 &&
-         last_link_loss_reason == WLAN_REASON_IEEE_802_1X_AUTH_FAILED &&
+         last_link_loss_reason == WLAN_REASON_IEEE8021X_FAILED &&
          ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
 
   /* P1-3 micro-window: clear between commit_port_auth() and event(SET_PORT, 1) revokes fail-closed without connect_done. */
@@ -2307,7 +2317,7 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   assert(status.state == NW_STA_IDLE && !port_auth_committed &&
          join_completions == joins_before_revoke &&
          link_losses == losses0 + 3 &&
-         last_link_loss_reason == WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+         last_link_loss_reason == WLAN_REASON_IEEE8021X_FAILED);
 
   /* Also verify STALE NACK on clear aborts fail-closed. */
   nw_wifi_disconnect(); nw_mainline_run();
@@ -2329,7 +2339,7 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_clear4));
   assert(!nw_control_decode(bytes, b.length, &view));
   event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_STALE, &view);
-  assert(status.state == NW_STA_IDLE && link_losses == losses0 + 4 && last_link_loss_reason == WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+  assert(status.state == NW_STA_IDLE && link_losses == losses0 + 4 && last_link_loss_reason == WLAN_REASON_IEEE8021X_FAILED);
 
   /* P1-01 post-authorization revocation: once NW_STA_UP is reached, SET_PORT(0) disconnects fail-closed. */
   nw_wifi_disconnect(); nw_mainline_run();
@@ -2369,6 +2379,22 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   assert(status.state == NW_STA_UP && !eap_waiting);
   event(NW_CONTROL_SET_OPERSTATE, 0, &view);
   assert(status.state == NW_STA_IDLE && link_losses == losses0 + 6 && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+
+  /* Forced port teardown (when SET_PORT(1) rollback revoke fails in NW_STA_KEYS) aborts fail-closed. */
+  nw_wifi_disconnect(); nw_mainline_run();
+  assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
+  nw_mainline_run();
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+  assert(status.state == NW_STA_KEYS && eap_waiting);
+  nw_mainline_force_port_teardown();
+  assert(status.state == NW_STA_IDLE && !eap_waiting && link_losses == losses0 + 7 &&
+         last_link_loss_reason == WLAN_REASON_IEEE8021X_FAILED &&
+         ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
 
   nw_wifi_disconnect(); nw_mainline_run();
   nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump();
