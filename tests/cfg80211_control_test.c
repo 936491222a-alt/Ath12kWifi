@@ -398,6 +398,8 @@ int main(void) {
   assert(exchange() == NW_CONTROL_OK && !netif_running(dev));
   assert(!nw_cfg80211_set_power(1) && opens == 3 && netif_running(dev));
   nw_wifi_control_detach(socket_owner); nw_wifi_control_poll(); lx_pump(); assert(!owner && stops == 3 && unregistrations == 1);
+  nl80211_notify_iface(rdev, &wdev, NL80211_CMD_DEL_INTERFACE);
+  assert(!nw_cfg80211_primary() && nw_cfg80211_set_power(0) == -ENODEV && nw_cfg80211_interface_closed() == 1);
   nl80211_exit(); unregister_netdevice(dev); free_netdev(dev); lx_pump();
   for (unsigned i = 0; i < 2; i++) free((void *)bss[i].pub.ies);
   free(rdev); assert(allocations == frees && observed);

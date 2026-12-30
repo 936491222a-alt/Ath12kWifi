@@ -176,6 +176,10 @@ static void receive_packet(void *context, size_t length, nw_packet_reader reader
 static void authorized_fixture(void) {
   /* Simulate port authorization through the formal pre-check + commit + event path. */
   memzero_explicit(&ui, sizeof(ui)); /* This fixture's new request has been consumed. */
+  ui_rev++;
+  forced_disconnect_pending = false;
+  close_obligation_pending = false;
+  power_close_pending = false;
   if (status.state != NW_STA_KEYS) status.state = NW_STA_KEYS;
   if (!is_valid_ether_addr(status.bssid)) {
     static const u8 fallback_bssid[ETH_ALEN] = {2, 6, 7, 8, 9, 10};
@@ -284,7 +288,10 @@ static void join_channel_hint(void) {
   memcpy(status.bssid, first, ETH_ALEN); status.state = NW_STA_UP;
   nw_mainline_rate_update(first, 12010); nw_mainline_rate_update(second, 999);
   struct nw_wifi_status copy; nw_wifi_status_get(&copy); assert(copy.tx_rate_100kbps == 12010);
+  /* Repeat power(1) while radio is already on MUST preserve active connection and rate. */
   nw_wifi_power(1); nw_mainline_run(); nw_wifi_status_get(&copy);
+  assert(copy.state == NW_STA_UP && copy.tx_rate_100kbps == 12010);
+  nw_wifi_power(0); nw_mainline_run(); nw_wifi_power(1); nw_mainline_run(); nw_wifi_status_get(&copy);
   assert(!copy.tx_rate_100kbps); bss_count = 0;
   authorized_fixture(); event(NW_CONTROL_SET_PORT, 0, &view); nw_wifi_status_get(&copy);
   assert(copy.state == NW_STA_IDLE && !copy.ssid_len && !copy.freq_mhz && !copy.tx_rate_100kbps);
@@ -304,6 +311,8 @@ static void power_and_scan_ordering(struct net_device *dev) {
   assert(!scan_waiting && !ui.operation && scan_completions == 1);
   nw_wifi_disconnect(); assert(nw_wifi_teardown_pending() && !nw_wifi_scan(NULL, 0) && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
   nw_mainline_run(); assert(scan_completions == 2 && !nw_wifi_teardown_pending()); /* Scan cannot replace a queued disconnect either. */
+  nw_wifi_power(1); assert(!nw_wifi_teardown_pending()); /* Already enabled -> idempotent no-op. */
+  nw_wifi_power(0); assert(nw_wifi_teardown_pending()); nw_mainline_run(); assert(!nw_wifi_teardown_pending());
   nw_wifi_power(1); assert(nw_wifi_teardown_pending()); nw_mainline_run(); assert(!nw_wifi_teardown_pending());
 }
 static void notification_boundary(struct net_device *dev) {
@@ -2731,8 +2740,8 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   ready(nw_cfg80211_primary());
   assert(__atomic_load_n(&port_teardown_rx_blocked, __ATOMIC_ACQUIRE));
 
-  /* R10 P1-03 + P2-03: generic REPORT_RESULT failure in NW_STA_UP aborts fail-closed + link_lost;
-   * stale REPORT_RESULT in IDLE is ignored; disconnect() cancels pending deferred link_lost. */
+  /* R10 P1-03 + R11 P2-06: wrong-BSSID REPORT_RESULT in NW_STA_UP is ignored; matching/generic failure aborts fail-closed;
+   * truly IDLE (ui.operation == 0) stale REPORT_RESULT is ignored. */
   assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
   nw_mainline_run();
   assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
@@ -2755,19 +2764,121 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   assert(nw_mainline_commit_port_auth(bssid, rev_u7, auth_epoch) == 1);
   assert(!__atomic_load_n(&port_teardown_rx_blocked, __ATOMIC_ACQUIRE));
   unsigned losses_r10 = link_losses, joins_before_r10 = join_completions;
+  const u8 wrong_bssid[] = {2, 0x99, 0x88, 0x77, 0x66, 0x55};
   assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 31, session, 1, 0));
   assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, NW_CONTROL_DRIVER_FAILED));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, wrong_bssid, ETH_ALEN));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_DRIVER_FAILED, &view);
+  assert(status.state == NW_STA_UP && link_losses == losses_r10 && !ui.operation);
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 32, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, NW_CONTROL_DRIVER_FAILED));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
   assert(!nw_control_decode(bytes, b.length, &view));
   event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_DRIVER_FAILED, &view);
   assert(status.state == NW_STA_IDLE && forced_disconnect_pending &&
          __atomic_load_n(&port_teardown_rx_blocked, __ATOMIC_ACQUIRE) &&
          ui.operation == NW_CONTROL_DISCONNECT_REQUEST &&
          link_losses == losses_r10 + 1 && join_completions == joins_before_r10);
-  /* Stale REPORT_RESULT in NW_STA_IDLE is ignored. */
+  /* Drain DISCONNECT_REQUEST first so UI is cleared (truly IDLE) before testing stale REPORT_RESULT. */
+  nw_mainline_run();
+  assert(status.state == NW_STA_IDLE && !ui.operation && !forced_disconnect_pending);
   event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_DRIVER_FAILED, &view);
-  assert(link_losses == losses_r10 + 1 && join_completions == joins_before_r10);
+  assert(link_losses == losses_r10 + 1 && join_completions == joins_before_r10 && !ui.operation);
+
+  /* R11 P1-01 + P1-02 + P2-06: Clean UP -> repeat power(1) preserves UP; normal disconnect() (no forced flag)
+   * followed by power(0) -> power(1) -> run() preserves close_obligation_pending and executes dev_close(). */
+  assert(!nw_wifi_connect(ssid, sizeof(ssid) - 1, bssid, NULL, 0));
+  nw_mainline_run();
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+  assert(nw_mainline_can_authorize_port(bssid, 0, &auth_epoch) == 1);
+  assert(nw_mainline_commit_port_auth(bssid, 0, auth_epoch) == 1);
+  assert(status.state == NW_STA_UP && !forced_disconnect_pending && !close_obligation_pending);
+  unsigned ep_up = epoch;
+  nw_wifi_power(1);
+  assert(status.state == NW_STA_UP && epoch == ep_up && !ui.operation);
+  nw_wifi_disconnect();
+  assert(!forced_disconnect_pending && close_obligation_pending && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+  nw_wifi_power(0);
+  assert(!forced_disconnect_pending && close_obligation_pending && power_close_pending);
+  nw_wifi_power(1);
+  assert(!forced_disconnect_pending && close_obligation_pending && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+  unsigned stops_p102 = stops;
+  nw_mainline_run();
+  assert(!close_obligation_pending && !power_close_pending && !ui.operation && stops == stops_p102 + 1u);
+
+  /* R11 P1-01 (JOIN preserved on repeat power(1)) + P1-03 (personal NW_STA_KEYS join_waiting teardown emits connect_done). */
+  assert(!nw_wifi_connect(ssid, sizeof(ssid) - 1, bssid, NULL, 0));
+  unsigned ep_j = epoch;
+  nw_wifi_power(1);
+  assert(ui.operation == NW_CONTROL_JOIN_REQUEST && join_waiting && epoch == ep_j);
+  nw_mainline_run();
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+  assert(status.state == NW_STA_KEYS && join_waiting && !external_eap_active);
+  unsigned joins_p103 = join_completions, losses_p103 = link_losses;
+  nw_mainline_force_port_teardown(bssid, epoch);
+  assert(status.state == NW_STA_IDLE && !join_waiting &&
+         join_completions == joins_p103 + 1 && join_result == NW_RES_FAILED &&
+         link_losses == losses_p103 && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+  nw_mainline_run();
+
+  /* R11 P2-05: ready() re-registration while eap_waiting == true cleans up session & allows reconnect while keeping RX block. */
+  assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
+  nw_mainline_run();
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+  assert(status.state == NW_STA_KEYS && eap_waiting && external_eap_active);
+  unsigned losses_p205 = link_losses, ep_p205 = epoch;
+  ready(nw_cfg80211_primary());
+  assert(!eap_waiting && !external_eap_active && status.state == NW_STA_IDLE &&
+         epoch != ep_p205 && link_losses == losses_p205 + 1 &&
+         __atomic_load_n(&port_teardown_rx_blocked, __ATOMIC_ACQUIRE));
+  assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
   nw_wifi_disconnect(); nw_mainline_run();
+
+  /* R11 P2-04: TX dequeued before PMK clear is dropped at final submission boundary without dev_queue_xmit. */
+  assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
+  nw_mainline_run();
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+  nw_mainline_note_external_eap_frame();
+  assert(!nw_wifi_set_pmk(pmk1, 32));
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(!nw_control_decode(last_set_pmk, last_set_pmk_length, &view));
+  uint64_t rev_u8tx = 0; assert(!nw_control_get_u64(&view, NW_CONTROL_ATTR_COOKIE, &rev_u8tx));
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 33, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK));
+  assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_u8tx));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_OK, &view);
+  assert(nw_mainline_can_authorize_port(bssid, rev_u8tx, &auth_epoch) == 1);
+  assert(nw_mainline_commit_port_auth(bssid, rev_u8tx, auth_epoch) == 1);
+  assert(!nw_wifi_tx_packet(ethernet, 60, read_packet, release_packet));
+  unsigned txf_before = tx_frames, rel_before = releases;
+  assert(!nw_wifi_set_pmk(NULL, 0));
+  transmit();
+  assert(tx_frames == txf_before && releases == rel_before + 1u);
+  nw_mainline_run();
   /* P2-03: disconnect() cancels deferred link_lost from PMK clear on UP. */
+  unsigned losses_p203 = link_losses;
   assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
   nw_mainline_run();
   assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
@@ -2781,7 +2892,7 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
   assert(!nw_control_decode(last_set_pmk, last_set_pmk_length, &view));
   uint64_t rev_u8 = 0; assert(!nw_control_get_u64(&view, NW_CONTROL_ATTR_COOKIE, &rev_u8));
-  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 32, session, 1, 0));
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 34, session, 1, 0));
   assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK));
   assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_u8));
   assert(!nw_control_decode(bytes, b.length, &view));
@@ -2793,7 +2904,7 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   nw_wifi_disconnect();
   assert(!pmk_clear_link_lost_pending);
   nw_mainline_run();
-  assert(link_losses == losses_r10 + 1);
+  assert(link_losses == losses_p203);
 
   /* Cleanly re-authorize once more so port_teardown_rx_blocked returns false before subsequent tests. */
   nw_wifi_disconnect(); nw_mainline_run();
