@@ -14,6 +14,7 @@ void nw_cfg80211_observe(const struct nw_cfg80211_observer *observer);
 struct net_device *nw_cfg80211_primary(void);
 /* Starting an attempt closes the old interface before changing its generation. */
 int nw_cfg80211_begin_attempt(void);
+int nw_cfg80211_interface_closed(void);
 int nw_cfg80211_set_power(int enabled);
 int nw_cfg80211_event_begin(struct nw_control_builder *builder, void *bytes, size_t size, unsigned operation, int status);
 int nw_cfg80211_event_send(struct nw_control_builder *builder);
@@ -26,7 +27,7 @@ int nw_mainline_can_authorize_port(const uint8_t *bssid, uint64_t pmk_cookie, un
 int nw_mainline_port_epoch_matches(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch);
 int nw_mainline_commit_port_auth(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch);
 int nw_mainline_port_is_authorized(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch);
-uint64_t nw_mainline_begin_port_revoke(const uint8_t *bssid, unsigned *epoch_out);
+uint64_t nw_mainline_begin_port_revoke(const uint8_t *bssid, unsigned session_epoch, unsigned *epoch_out);
 void nw_mainline_end_port_revoke(uint64_t revoke_token);
 void nw_mainline_force_port_teardown(const uint8_t *bssid, unsigned expected_epoch);
 #endif
