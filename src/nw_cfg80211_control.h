@@ -20,4 +20,5 @@ int nw_cfg80211_event_send(struct nw_control_builder *builder);
 /* Consumes the start mark of the last scan started by cfg80211_scan(): whether a BSS was added or refreshed after that point. */
 int nw_cfg80211_scan_cache_updated(struct net_device *dev, int success);
 void nw_cfg80211_scan_cache_discard(void);
+int nw_cfg80211_tx_external_eapol(const uint8_t *destination, const void *payload, size_t length, int no_encrypt);
 #endif
