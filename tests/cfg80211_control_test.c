@@ -10,8 +10,8 @@ static u64 ticks;
 static unsigned allocations, frees, opens, stops, auths, assocs, keys, ports, port_revokes, eapols, observed;
 static u8 ap[ETH_ALEN] = {2,6,7,8,9,10}, mac[ETH_ALEN] = {2,1,2,3,4,5};
 static int stub_external_eap, stub_port_can_auth = 1, stub_port_commit = 1, stub_port_is_auth = 1, stub_revoke_rc;
-static uint64_t stub_last_pmk_cookie;
-static unsigned stub_forced_teardowns, stub_last_teardown_epoch, stub_eap_frames_noted;
+static uint64_t stub_last_pmk_cookie, stub_revoke_seq;
+static unsigned stub_forced_teardowns, stub_last_teardown_epoch, stub_begin_revokes, stub_end_revokes, stub_eap_frames_noted;
 int nw_wifi_external_eap_active(void) { return stub_external_eap; }
 void nw_mainline_note_external_eap_frame(void) { stub_eap_frames_noted++; }
 int nw_mainline_can_authorize_port(const uint8_t *bssid, uint64_t pmk_cookie, unsigned *epoch_out) {
@@ -30,8 +30,18 @@ int nw_mainline_port_is_authorized(const uint8_t *bssid, uint64_t pmk_cookie, un
   stub_last_pmk_cookie = pmk_cookie;
   return stub_port_is_auth;
 }
-void nw_mainline_force_port_teardown(const uint8_t *bssid, unsigned expected_epoch) {
+uint64_t nw_mainline_begin_port_revoke(const uint8_t *bssid, unsigned *epoch_out) {
   assert(bssid && ether_addr_equal(bssid, ap));
+  stub_begin_revokes++;
+  if (epoch_out) *epoch_out = 7;
+  return ++stub_revoke_seq;
+}
+void nw_mainline_end_port_revoke(uint64_t revoke_token) {
+  assert(revoke_token == stub_revoke_seq);
+  stub_end_revokes++;
+}
+void nw_mainline_force_port_teardown(const uint8_t *bssid, unsigned expected_epoch) {
+  assert(bssid && ether_addr_equal(bssid, ap) && expected_epoch != 0);
   stub_last_teardown_epoch = expected_epoch;
   stub_forced_teardowns++;
 }
@@ -322,12 +332,15 @@ int main(void) {
   assert(exchange() == NW_CONTROL_STALE && ports == 4 && port_revokes == 3 &&
          stub_last_pmk_cookie == 42 && stub_forced_teardowns == 2 && stub_last_teardown_epoch == 7);
   stub_port_is_auth = 1;
-  /* Ordinary SET_PORT(0) lower revoke failure (R8 P1-03): must trigger forced local teardown (RX block). */
+  /* Ordinary SET_PORT(0) lower revoke failure (R8 P1-03 + R9 P1-02): must pass snapshotted non-zero epoch and force local teardown. */
   stub_revoke_rc = -EIO;
   begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 0);
   assert(exchange() == NW_CONTROL_DRIVER_FAILED && port_revokes == 4 &&
-         stub_forced_teardowns == 3 && stub_last_teardown_epoch == 0);
+         stub_forced_teardowns == 3 && stub_last_teardown_epoch == 7);
   stub_revoke_rc = 0;
+  begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 0);
+  assert(exchange() == NW_CONTROL_OK && port_revokes == 5 &&
+         stub_begin_revokes >= 4 && stub_end_revokes >= 2);
   /* External-EAP TX_EAPOL must allow EAPOL-Key (type 3) and reject EAP-Packet (type 0). */
   stub_external_eap = 1;
   begin(NW_CONTROL_TX_EAPOL); nw_control_put(&request, NW_CONTROL_ATTR_BSSID, ap, ETH_ALEN);

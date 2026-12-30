@@ -340,33 +340,39 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
       if (!value && observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
       return value ? NW_CONTROL_NOT_READY : NW_CONTROL_OK;
     }
-    const u8 *peer = primary->ieee80211_ptr->u.client.connected_addr;
-    unsigned auth_epoch = 0;
-    uint64_t pmk_cookie = 0;
+    u8 peer_bssid[ETH_ALEN];
+    memcpy(peer_bssid, primary->ieee80211_ptr->u.client.connected_addr, ETH_ALEN);
+    unsigned auth_epoch = 0, revoke_epoch = 0;
+    uint64_t pmk_cookie = 0, revoke_token = 0;
     if (value) {
-      if (!is_valid_ether_addr(peer)) return NW_CONTROL_NOT_READY;
+      if (!is_valid_ether_addr(peer_bssid)) return NW_CONTROL_NOT_READY;
       if (nw_control_get_u64(request, NW_CONTROL_ATTR_COOKIE, &pmk_cookie) != 0) pmk_cookie = 0;
-      int port_check = nw_mainline_can_authorize_port(peer, pmk_cookie, &auth_epoch);
+      int port_check = nw_mainline_can_authorize_port(peer_bssid, pmk_cookie, &auth_epoch);
       if (port_check == 2) return NW_CONTROL_OK;
       if (port_check != 1) return NW_CONTROL_STALE;
+    } else {
+      if (!is_valid_ether_addr(peer_bssid)) return NW_CONTROL_NOT_READY;
+      revoke_token = nw_mainline_begin_port_revoke(peer_bssid, &revoke_epoch);
     }
     if (!rdev->ops->change_station) {
-      if (!value) nw_mainline_force_port_teardown(peer, 0);
+      if (!value) nw_mainline_force_port_teardown(peer_bssid, revoke_epoch);
       return NW_CONTROL_UNSUPPORTED;
     }
     struct station_parameters parameters = { .listen_interval = -1, .support_p2p_ps = -1,
       .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = value ? BIT(NL80211_STA_FLAG_AUTHORIZED) : 0 };
-    int result = rdev_change_station(rdev, primary, peer, &parameters);
-    if (!result && value && !nw_mainline_commit_port_auth(peer, pmk_cookie, auth_epoch)) {
+    int result = rdev_change_station(rdev, primary, peer_bssid, &parameters);
+    if (!result && value && !nw_mainline_commit_port_auth(peer_bssid, pmk_cookie, auth_epoch)) {
       /* Connection identity or PMK cookie/gen changed while rdev_change_station() ran: revoke immediately. */
+      revoke_token = nw_mainline_begin_port_revoke(peer_bssid, &revoke_epoch);
       struct station_parameters revoke = { .listen_interval = -1, .support_p2p_ps = -1,
         .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = 0 };
-      int revoke_rc = rdev_change_station(rdev, primary, peer, &revoke);
+      int revoke_rc = rdev_change_station(rdev, primary, peer_bssid, &revoke);
       if (revoke_rc) {
         lx_log(3, "wifi: SET_PORT(1) rollback revoke failed (%d); forcing local teardown", revoke_rc);
-        nw_mainline_force_port_teardown(peer, auth_epoch);
-      } else if (observer.event) {
-        observer.event(NW_CONTROL_SET_PORT, 0, request);
+        nw_mainline_force_port_teardown(peer_bssid, revoke_epoch);
+      } else {
+        nw_mainline_end_port_revoke(revoke_token);
+        if (observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
       }
       return NW_CONTROL_STALE;
     }
@@ -375,18 +381,21 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
        * even when lower rdev_change_station() returns an error on port close. */
       if (result) {
         lx_log(3, "wifi: SET_PORT(0) lower revoke failed (%d); forcing local port close", result);
-        nw_mainline_force_port_teardown(peer, 0);
-      } else if (observer.event) {
-        observer.event(NW_CONTROL_SET_PORT, 0, request);
+        nw_mainline_force_port_teardown(peer_bssid, revoke_epoch);
+      } else {
+        nw_mainline_end_port_revoke(revoke_token);
+        if (observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
       }
     } else if (!result) {
       if (observer.event) observer.event(NW_CONTROL_SET_PORT, value, request);
-      if (!nw_mainline_port_is_authorized(peer, pmk_cookie, auth_epoch)) {
+      if (!nw_mainline_port_is_authorized(peer_bssid, pmk_cookie, auth_epoch)) {
         /* Committed port was invalidated before RPC completed: revoke both lower and local port and report STALE. */
+        revoke_token = nw_mainline_begin_port_revoke(peer_bssid, &revoke_epoch);
         struct station_parameters revoke = { .listen_interval = -1, .support_p2p_ps = -1,
           .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = 0 };
-        (void)rdev_change_station(rdev, primary, peer, &revoke);
-        nw_mainline_force_port_teardown(peer, auth_epoch);
+        int revoke_rc = rdev_change_station(rdev, primary, peer_bssid, &revoke);
+        if (!revoke_rc) nw_mainline_end_port_revoke(revoke_token);
+        nw_mainline_force_port_teardown(peer_bssid, revoke_epoch);
         return NW_CONTROL_STALE;
       }
     }
@@ -504,7 +513,7 @@ int nw_cfg80211_set_power(int enabled) {
   if (!primary) return -ENODEV;
   nw_cfg80211_scan_cache_discard();
   if (!enabled && observer.before_radio_stop) observer.before_radio_stop();
-  if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;
+  if (radio_enabled == !!enabled && (!enabled ? !netif_running(primary) : netif_running(primary))) return 0;
   rtnl_lock();
   if (!enabled) { radio_enabled = false; dev_close(primary); }
   generation++; snapshot_free();
