@@ -2172,12 +2172,18 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   assert(nw_mainline_commit_port_auth(bssid, 1, auth_epoch) == 0);
   assert(status.state == NW_STA_KEYS && eap_waiting);
 
-  /* R7 P1-02: Un-ACKed QUEUED PMK MUST NOT permit port authorization (even with its pending cookie). */
+  /* R7 P1-02 + R8 P2-04: Un-ACKed QUEUED PMK MUST NOT permit port auth OR accept premature ACK before dispatch. */
   nw_mainline_note_external_eap_frame();
   unsigned pmk_sent0 = set_pmk_events_sent;
   assert(!nw_wifi_set_pmk(pmk1, 32));
   uint64_t rev_queued1 = pending_pmk_rev;
-  assert(pending_pmk_state == NW_PMK_QUEUED && !memcmp(pending_pmk, pmk1, 32));
+  assert(pending_pmk_state == NW_PMK_QUEUED && !pending_pmk_dispatched && !memcmp(pending_pmk, pmk1, 32));
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 10, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK));
+  assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_queued1));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_OK, &view);
+  assert(pending_pmk_state == NW_PMK_QUEUED && installed_pmk_rev == 0);
   assert(nw_mainline_can_authorize_port(bssid, rev_queued1, &auth_epoch) == 0);
   assert(nw_mainline_commit_port_auth(bssid, rev_queued1, auth_epoch) == 0);
   assert(!nw_wifi_set_pmk(NULL, 0));
@@ -2279,15 +2285,21 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   assert(nw_mainline_port_is_authorized(bssid, rev_set2, auth_epoch) == 1);
   assert(nw_mainline_port_is_authorized(bssid, rev_promoted, auth_epoch) == 0);
 
-  /* R7 P1-01: Clear while NW_STA_UP tears down IMMEDIATELY (non-overwritable; subsequent SET returns -ENOTCONN,
-   * and normal TX is immediately blocked). */
+  /* R7 P1-01 + R8 P1-02 + R8 P2-03: Clear while NW_STA_UP tears down state & blocks TX/RX synchronously,
+   * defers link_lost() to worker thread (nw_mainline_run), rejects subsequent SET, and survives duplicate power(1). */
   assert(!nw_wifi_set_pmk(NULL, 0));
-  assert(status.state == NW_STA_IDLE && link_losses == losses0 + 1 &&
-         last_link_loss_reason == WLAN_REASON_IEEE8021X_FAILED &&
+  assert(status.state == NW_STA_IDLE && link_losses == losses0 &&
+         pmk_clear_link_lost_pending && nw_mainline_pending() &&
          ui.operation == NW_CONTROL_DISCONNECT_REQUEST &&
          __atomic_load_n(&port_teardown_rx_blocked, __ATOMIC_ACQUIRE));
   assert(nw_wifi_set_pmk(pmk1, 32) == -ENOTCONN);
   assert(nw_wifi_tx_packet(ethernet, 60, read_packet, release_packet) == -ENOBUFS);
+  /* Duplicate radio power(1) MUST NOT erase the pending forced disconnect (R8 P2-03). */
+  nw_wifi_power(1);
+  assert(ui.operation == NW_CONTROL_DISCONNECT_REQUEST && forced_disconnect_pending);
+  nw_mainline_run();
+  assert(!pmk_clear_link_lost_pending && link_losses == losses0 + 1 &&
+         last_link_loss_reason == WLAN_REASON_IEEE8021X_FAILED);
 
   /* P1-3 TOCTOU: clear + re-set between can_authorize_port() and commit_port_auth() / SET_PORT(1)
    * MUST fail commit_port_auth() due to installed_pmk_rev/pmk_auth_gen change, AND fail-closed on uncommitted SET_PORT(1). */
@@ -2348,8 +2360,10 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   unsigned joins_before_revoke = join_completions;
   assert(!nw_wifi_set_pmk(NULL, 0));
   assert(status.state == NW_STA_IDLE && !port_auth_committed &&
+         pmk_clear_link_lost_pending &&
          nw_mainline_port_is_authorized(bssid, rev_t2, auth_epoch) == 0);
   event(NW_CONTROL_SET_PORT, 1, &view);
+  nw_mainline_run();
   assert(status.state == NW_STA_IDLE && !port_auth_committed &&
          join_completions == joins_before_revoke &&
          link_losses == losses0 + 3 &&
@@ -2432,8 +2446,10 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   event(NW_CONTROL_SET_OPERSTATE, 0, &view);
   assert(status.state == NW_STA_IDLE && link_losses == losses0 + 6 && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
 
-  /* Forced port teardown (when SET_PORT(1) rollback revoke fails in NW_STA_KEYS) aborts fail-closed
-   * and blocks both normal TX and normal RX (P2-01). */
+  /* Forced port teardown (R8 P1-01 + P1-03 + P2-01 + P2-02):
+   * 1. Stale epoch teardown MUST NOT clobber a newer session.
+   * 2. Matching epoch teardown aborts fail-closed and blocks both TX and RX.
+   * 3. Legitimate subsequent commit_port_auth() clears RX block without manual override. */
   nw_wifi_disconnect(); nw_mainline_run();
   assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
   nw_mainline_run();
@@ -2444,7 +2460,10 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
   assert(!nw_control_decode(bytes, b.length, &view));
   event(NW_CONTROL_ASSOC_RESULT, 0, &view);
   assert(status.state == NW_STA_KEYS && eap_waiting);
-  nw_mainline_force_port_teardown();
+  unsigned cur_ep = epoch;
+  nw_mainline_force_port_teardown(bssid, cur_ep - 1u);
+  assert(status.state == NW_STA_KEYS && eap_waiting && link_losses == losses0 + 6);
+  nw_mainline_force_port_teardown(bssid, cur_ep);
   assert(status.state == NW_STA_IDLE && !eap_waiting && link_losses == losses0 + 7 &&
          last_link_loss_reason == WLAN_REASON_IEEE8021X_FAILED &&
          ui.operation == NW_CONTROL_DISCONNECT_REQUEST &&
@@ -2463,7 +2482,19 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
     assert(!primary_dev->input(primary_dev, blocked_rx));
     assert(receives == rx_before && rx_drops == drops_before + 1);
   }
-  __atomic_store_n(&port_teardown_rx_blocked, false, __ATOMIC_RELEASE);
+  /* Re-authorize cleanly on a new session -> port_teardown_rx_blocked clears automatically. */
+  nw_wifi_disconnect(); nw_mainline_run();
+  assert(!nw_wifi_connect(ssid, sizeof(ssid) - 1, bssid, NULL, 0));
+  nw_mainline_run();
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+  assert(nw_mainline_can_authorize_port(bssid, 0, &auth_epoch) == 1);
+  assert(nw_mainline_commit_port_auth(bssid, 0, auth_epoch) == 1);
+  assert(!__atomic_load_n(&port_teardown_rx_blocked, __ATOMIC_ACQUIRE));
 
   nw_wifi_disconnect(); nw_mainline_run();
   nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump();

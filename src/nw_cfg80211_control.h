@@ -26,5 +26,5 @@ int nw_mainline_can_authorize_port(const uint8_t *bssid, uint64_t pmk_cookie, un
 int nw_mainline_port_epoch_matches(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch);
 int nw_mainline_commit_port_auth(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch);
 int nw_mainline_port_is_authorized(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch);
-void nw_mainline_force_port_teardown(void);
+void nw_mainline_force_port_teardown(const uint8_t *bssid, unsigned expected_epoch);
 #endif

@@ -8,30 +8,35 @@
 
 static u64 ticks;
 static unsigned allocations, frees, opens, stops, auths, assocs, keys, ports, port_revokes, eapols, observed;
+static u8 ap[ETH_ALEN] = {2,6,7,8,9,10}, mac[ETH_ALEN] = {2,1,2,3,4,5};
 static int stub_external_eap, stub_port_can_auth = 1, stub_port_commit = 1, stub_port_is_auth = 1, stub_revoke_rc;
 static uint64_t stub_last_pmk_cookie;
-static unsigned stub_forced_teardowns, stub_eap_frames_noted;
+static unsigned stub_forced_teardowns, stub_last_teardown_epoch, stub_eap_frames_noted;
 int nw_wifi_external_eap_active(void) { return stub_external_eap; }
 void nw_mainline_note_external_eap_frame(void) { stub_eap_frames_noted++; }
 int nw_mainline_can_authorize_port(const uint8_t *bssid, uint64_t pmk_cookie, unsigned *epoch_out) {
-  (void)bssid;
+  assert(bssid && ether_addr_equal(bssid, ap));
   stub_last_pmk_cookie = pmk_cookie;
   if (epoch_out) *epoch_out = 7;
   return stub_port_can_auth;
 }
 int nw_mainline_commit_port_auth(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch) {
-  (void)bssid; (void)expected_epoch;
+  assert(bssid && ether_addr_equal(bssid, ap) && expected_epoch == 7);
   stub_last_pmk_cookie = pmk_cookie;
   return stub_port_commit;
 }
 int nw_mainline_port_is_authorized(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch) {
-  (void)bssid; (void)pmk_cookie; (void)expected_epoch;
+  assert(bssid && ether_addr_equal(bssid, ap) && expected_epoch == 7);
+  stub_last_pmk_cookie = pmk_cookie;
   return stub_port_is_auth;
 }
-void nw_mainline_force_port_teardown(void) { stub_forced_teardowns++; }
+void nw_mainline_force_port_teardown(const uint8_t *bssid, unsigned expected_epoch) {
+  assert(bssid && ether_addr_equal(bssid, ap));
+  stub_last_teardown_epoch = expected_epoch;
+  stub_forced_teardowns++;
+}
 static unsigned reply_sequence;
 static u8 last_reply[8192], last_event[8192]; static size_t reply_length, event_length;
-static u8 ap[ETH_ALEN] = {2,6,7,8,9,10}, mac[ETH_ALEN] = {2,1,2,3,4,5};
 static struct cfg80211_internal_bss bss[2];
 static unsigned bss_refs;
 static unsigned registrations, unregistrations, management_frames;
@@ -310,12 +315,19 @@ int main(void) {
   begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1);
   assert(exchange() == NW_CONTROL_STALE && ports == 3 && port_revokes == 2 && stub_forced_teardowns == 1);
   stub_port_commit = 1; stub_revoke_rc = 0;
-  /* Post-commit revocation (P2-02): RPC must revoke lower port and return NW_CONTROL_STALE (never OK). */
-  stub_port_is_auth = 0;
+  /* Post-commit revocation (R8 P1-01 + P2-02): even when lower revoke succeeds, force local teardown and return STALE. */
+  stub_port_is_auth = 0; stub_revoke_rc = 0;
   begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1);
   nw_control_put_u64(&request, NW_CONTROL_ATTR_COOKIE, 42);
-  assert(exchange() == NW_CONTROL_STALE && ports == 4 && port_revokes == 3 && stub_last_pmk_cookie == 42);
+  assert(exchange() == NW_CONTROL_STALE && ports == 4 && port_revokes == 3 &&
+         stub_last_pmk_cookie == 42 && stub_forced_teardowns == 2 && stub_last_teardown_epoch == 7);
   stub_port_is_auth = 1;
+  /* Ordinary SET_PORT(0) lower revoke failure (R8 P1-03): must trigger forced local teardown (RX block). */
+  stub_revoke_rc = -EIO;
+  begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 0);
+  assert(exchange() == NW_CONTROL_DRIVER_FAILED && port_revokes == 4 &&
+         stub_forced_teardowns == 3 && stub_last_teardown_epoch == 0);
+  stub_revoke_rc = 0;
   /* External-EAP TX_EAPOL must allow EAPOL-Key (type 3) and reject EAP-Packet (type 0). */
   stub_external_eap = 1;
   begin(NW_CONTROL_TX_EAPOL); nw_control_put(&request, NW_CONTROL_ATTR_BSSID, ap, ETH_ALEN);

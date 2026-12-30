@@ -351,7 +351,7 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
       if (port_check != 1) return NW_CONTROL_STALE;
     }
     if (!rdev->ops->change_station) {
-      if (!value && observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
+      if (!value) nw_mainline_force_port_teardown(peer, 0);
       return NW_CONTROL_UNSUPPORTED;
     }
     struct station_parameters parameters = { .listen_interval = -1, .support_p2p_ps = -1,
@@ -364,26 +364,29 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
       int revoke_rc = rdev_change_station(rdev, primary, peer, &revoke);
       if (revoke_rc) {
         lx_log(3, "wifi: SET_PORT(1) rollback revoke failed (%d); forcing local teardown", revoke_rc);
-        nw_mainline_force_port_teardown();
+        nw_mainline_force_port_teardown(peer, auth_epoch);
       } else if (observer.event) {
         observer.event(NW_CONTROL_SET_PORT, 0, request);
       }
       return NW_CONTROL_STALE;
     }
     if (!value) {
-      /* Fail-closed: always revoke local authorization, advance epoch, and queue teardown
+      /* Fail-closed: always revoke local authorization, block RX, advance epoch, and queue teardown
        * even when lower rdev_change_station() returns an error on port close. */
-      if (result)
+      if (result) {
         lx_log(3, "wifi: SET_PORT(0) lower revoke failed (%d); forcing local port close", result);
-      if (observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
+        nw_mainline_force_port_teardown(peer, 0);
+      } else if (observer.event) {
+        observer.event(NW_CONTROL_SET_PORT, 0, request);
+      }
     } else if (!result) {
       if (observer.event) observer.event(NW_CONTROL_SET_PORT, value, request);
       if (!nw_mainline_port_is_authorized(peer, pmk_cookie, auth_epoch)) {
-        /* Committed port was revoked before notification completed: revoke lower port and report STALE. */
+        /* Committed port was invalidated before RPC completed: revoke both lower and local port and report STALE. */
         struct station_parameters revoke = { .listen_interval = -1, .support_p2p_ps = -1,
           .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = 0 };
-        if (rdev_change_station(rdev, primary, peer, &revoke))
-          nw_mainline_force_port_teardown();
+        (void)rdev_change_station(rdev, primary, peer, &revoke);
+        nw_mainline_force_port_teardown(peer, auth_epoch);
         return NW_CONTROL_STALE;
       }
     }
@@ -687,7 +690,7 @@ bool cfg80211_rx_control_port(struct net_device *dev, struct sk_buff *skb, bool 
   u8 *bytes = kmalloc(allocation, GFP_ATOMIC); struct nw_control_builder b;
   if (!bytes) return false;
   u8 *payload = bytes + capacity;
-  if (skb_copy_bits(skb, 0, payload, skb->len)) { kfree(bytes); return false; }
+  if (skb_copy_bits(skb, 0, payload, skb->len)) { memzero_explicit(bytes, allocation); kfree(bytes); return false; }
   int result = nw_cfg80211_event_begin(&b, bytes, capacity, NW_CONTROL_RX_EAPOL, 0) ||
     nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ethernet->h_source, ETH_ALEN) ||
     nw_control_put_u32(&b, NW_CONTROL_ATTR_NO_ENCRYPT, unencrypted) ||
