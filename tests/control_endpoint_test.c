@@ -34,13 +34,21 @@ static void halt(void) { abort(); }
 static void log_line(int level, const char *line) { (void)level; (void)line; }
 static const struct lx_platform platform = { .now_ms = now, .sleep_ms = sleep_ms, .poll = nothing,
   .alloc = heap_alloc, .free = heap_free, .halt = halt, .log = log_line };
-static uint64_t session;
+static uint64_t session, expected_send_session;
 static unsigned opened, closed, dispatched, sent, send_attempts;
-static bool blocked, wake_in_send, in_dispatch;
+static bool blocked, wake_in_send, reattach_in_send, in_dispatch;
 static _Thread_local bool socket_callback;
 static uint8_t last_reply[8192]; static size_t last_length;
+static int deny_publish_cb(void *context, int commit) { (void)context; (void)commit; return 0; }
 static int send_message(void *context, uint64_t id, const void *bytes, size_t length) {
-  (void)context; assert(id == session && length <= sizeof(last_reply)); send_attempts++;
+  (void)context; assert((id == session || id == expected_send_session) && length <= sizeof(last_reply)); send_attempts++;
+  if (reattach_in_send) {
+    reattach_in_send = false;
+    expected_send_session = id;
+    nw_wifi_control_detach(id);
+    assert(!nw_wifi_control_attach(&session) && session != id);
+    return NW_CONTROL_SEND_AGAIN;
+  }
   if (wake_in_send) { wake_in_send = false; nw_wifi_control_writable(id); return NW_CONTROL_SEND_AGAIN; }
   if (blocked) return NW_CONTROL_SEND_AGAIN;
   struct nw_control_view view; assert(!nw_control_decode(bytes, length, &view) && view.header.session == id);
@@ -112,12 +120,31 @@ int main(void) {
   assert(!nw_control_put(&builder, NW_CONTROL_ATTR_IE, scan_ies, sizeof(scan_ies))); length = builder.length;
   unsigned accepted = 0; while (nw_wifi_control_receive(session, length, copy_message, bytes) == NW_CONTROL_OK) accepted++;
   assert(accepted && accepted < 128); nw_wifi_control_detach(session); drain(); assert(closed == 2);
+  /* R13 P2-05: stale AGAIN after detach + attach MUST NOT stall tx_ready for the new session. */
   assert(!nw_wifi_control_attach(&session));
+  expected_send_session = session;
+  length = packet(bytes, NW_CONTROL_REQUEST, NW_CONTROL_INFO, session, 7);
+  reattach_in_send = true;
+  assert(!nw_wifi_control_receive(session, length, copy_message, bytes));
+  drain(); assert(closed == 3 && dispatched == 16);
+  unsigned before_reattach_send = sent;
+  length = packet(bytes, NW_CONTROL_REQUEST, NW_CONTROL_INFO, session, 7);
+  assert(!nw_wifi_control_receive(session, length, copy_message, bytes));
+  drain(); assert(sent == before_reattach_send + 1);
+  /* R13 P2-04: cancelled/stale checked publish on a full TX queue MUST NOT detach the client. */
+  struct nw_control_builder sbuilder; uint8_t small[128];
+  assert(!nw_control_begin(&sbuilder, small, sizeof(small), NW_CONTROL_EVENT, NW_CONTROL_SCAN_STARTED, 0, session, 7, 0));
+  for (nw_wifi_control_stats_get(&stats); stats.tx_items < 128; nw_wifi_control_stats_get(&stats))
+    assert(nw_wifi_control_publish(session, small, sbuilder.length) == NW_CONTROL_OK);
+  assert(nw_wifi_control_publish_checked(session, small, sbuilder.length, deny_publish_cb, NULL) == -ECANCELED);
+  nw_wifi_control_stats_get(&stats);
+  assert(stats.active_session == session && !stats.tx_full && stats.tx_items == 128);
+  drain(); assert(closed == 3);
   static uint8_t large[65536], payload[60000];
   assert(!nw_control_begin(&builder, large, sizeof(large), NW_CONTROL_EVENT, NW_CONTROL_RX_EAPOL, 0, session, 7, 0));
   assert(!nw_control_put(&builder, NW_CONTROL_ATTR_EAPOL, payload, sizeof(payload)));
   unsigned published = 0; while (nw_wifi_control_publish(session, large, builder.length) == NW_CONTROL_OK) published++;
-  assert(published > 0 && published < 16); drain(); assert(closed == 3);
+  assert(published > 0 && published < 16); drain(); assert(closed == 4);
   nw_wifi_control_shutdown(); nw_wifi_control_stats_get(&stats);
   assert(!stats.rx_items && !stats.tx_items && !stats.rx_bytes && !stats.tx_bytes && stats.stale_sessions == 1 && stats.rx_full && stats.tx_full);
   assert(allocated == freed && wakes && send_attempts > sent);

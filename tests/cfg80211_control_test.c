@@ -402,6 +402,8 @@ int main(void) {
   uint64_t stale_gen = generation;
   assert(!nw_cfg80211_primary() && nw_cfg80211_set_power(0) == -ENODEV && nw_cfg80211_interface_closed() == 1);
   assert(generation > stale_gen);
+  /* R13 P1-02: failed set_power(1) while !primary must keep radio_enabled == false across re-registration. */
+  assert(nw_cfg80211_set_power(1) == -ENODEV);
   uint64_t post_off_gen = generation;
   assert(!nw_wifi_control_attach(&socket_owner));
   nl80211_notify_iface(rdev, &wdev, NL80211_CMD_NEW_INTERFACE);

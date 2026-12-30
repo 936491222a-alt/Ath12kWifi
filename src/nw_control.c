@@ -68,11 +68,14 @@ static void flush_send(void) {
     struct control_item *item = tx_head; uint64_t epoch = writable_epoch;
     bool send = item && bound && client && client->session == item->session;
     if (!item || (send && !tx_ready)) { lx_shared_spin_unlock(&control_lock); return; }
+    uint64_t item_session = item->session;
     lx_shared_spin_unlock(&control_lock);
-    int result = send ? transport.send(transport.context, item->session, item_bytes(item), item->length) : NW_CONTROL_SEND_CLOSED;
+    int result = send ? transport.send(transport.context, item_session, item_bytes(item), item->length) : NW_CONTROL_SEND_CLOSED;
     lx_shared_spin_lock(&control_lock);
     if (result == NW_CONTROL_SEND_AGAIN) {
-      stats.send_retries++; if (epoch == writable_epoch) tx_ready = false;
+      stats.send_retries++;
+      if (send && client && client->session == item_session && epoch == writable_epoch)
+        tx_ready = false;
       lx_shared_spin_unlock(&control_lock); return;
     }
     BUG_ON(pop(&tx_head, &tx_tail) != item); stats.tx_items--; stats.tx_bytes -= item->capacity;
@@ -148,6 +151,7 @@ int nw_wifi_control_attach(uint64_t *session) {
   created->session = next_session;
   created->open = (struct control_item){ .kind = ITEM_OPEN, .session = next_session, .owner = created };
   created->close = (struct control_item){ .kind = ITEM_CLOSE, .session = next_session, .owner = created };
+  if (!++writable_epoch) writable_epoch++;
   client = created; stats.connections++; tx_ready = true; *session = next_session; lx_shared_spin_unlock(&control_lock); return NW_CONTROL_OK;
 }
 int nw_wifi_control_receive(uint64_t session, size_t length, int (*reader)(void *, void *, size_t), void *context) {
@@ -177,7 +181,7 @@ void nw_wifi_control_writable(uint64_t session) {
   lx_shared_spin_unlock(&control_lock); wake_worker();
 }
 int nw_wifi_control_publish_checked(uint64_t session, const void *bytes, size_t length,
-                                    int (*allow)(void *context), void *context) {
+                                    int (*allow)(void *context, int commit), void *context) {
   struct nw_control_view view;
   if (nw_control_decode(bytes, length, &view) || view.header.kind != NW_CONTROL_EVENT || view.header.session != session)
     return NW_CONTROL_INVALID;
@@ -190,6 +194,11 @@ int nw_wifi_control_publish_checked(uint64_t session, const void *bytes, size_t 
     release_message(item);
     return NW_CONTROL_NOT_READY;
   }
+  if (allow && !allow(context, 0)) {
+    lx_shared_spin_unlock(&control_lock);
+    release_message(item);
+    return -ECANCELED;
+  }
   if (stats.tx_items >= ITEM_LIMIT || item->capacity > TX_LIMIT - stats.tx_bytes) {
     stats.events++;
     stats.tx_full++;
@@ -199,7 +208,7 @@ int nw_wifi_control_publish_checked(uint64_t session, const void *bytes, size_t 
     wake_worker();
     return NW_CONTROL_NO_MEMORY;
   }
-  if (allow && !allow(context)) {
+  if (allow && !allow(context, 1)) {
     lx_shared_spin_unlock(&control_lock);
     release_message(item);
     return -ECANCELED;

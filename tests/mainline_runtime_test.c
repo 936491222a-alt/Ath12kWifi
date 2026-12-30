@@ -2129,16 +2129,21 @@ static void awdl_hwdp_ba_session_regression(void) {
   nw_awdl_bridge_register_hw_dp(NULL, NULL);
 }
 
+static unsigned probe_reads;
 static int revoke_pmk_in_reader(void *context, size_t offset, void *target, size_t length) {
   assert(context == ethernet && offset <= sizeof(ethernet) && length <= sizeof(ethernet) - offset);
-  reads++;
   memcpy(target, ethernet + offset, length);
+  if (length <= 2u) {
+    probe_reads++;
+    return 0;
+  }
+  reads++;
   assert(!nw_wifi_set_pmk(NULL, 0));
   return 0;
 }
 
 static void external_eap_operstate_and_pmk_clear_regression(void) {
-  const struct nw_wifi_events callbacks = { .connect_done = joined, .link_lost = lost_link };
+  const struct nw_wifi_events callbacks = { .connect_done = joined, .link_lost = lost_link, .scan_done = scan_completed };
   nw_wifi_set_events(&callbacks);
   uint64_t session;
   assert(!nw_wifi_control_attach(&session));
@@ -2975,10 +2980,11 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
     event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_OK, &view);
     assert(nw_mainline_can_authorize_port(bssid, rev_deq, &auth_epoch) == 1);
     assert(nw_mainline_commit_port_auth(bssid, rev_deq, auth_epoch) == 1);
+    unsigned probes_deq = probe_reads, txf_deq = tx_frames, rel_deq = releases, reads_deq = reads;
     assert(!nw_wifi_tx_packet(ethernet, 60, revoke_pmk_in_reader, release_packet));
-    unsigned txf_deq = tx_frames, rel_deq = releases, reads_deq = reads;
+    assert(probe_reads == probes_deq + 1u && reads == reads_deq && status.state == NW_STA_UP);
     transmit();
-    assert(reads == reads_deq + 1u && tx_frames == txf_deq && releases == rel_deq + 1u);
+    assert(reads == reads_deq + 1u && tx_frames == txf_deq && releases == rel_deq + 1u && status.state == NW_STA_IDLE);
     nw_mainline_run();
     nw_wifi_disconnect(); nw_mainline_run();
     nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump();
@@ -3019,6 +3025,23 @@ static void external_eap_operstate_and_pmk_clear_regression(void) {
     unsigned comp_before = join_completions, loss_before = link_losses;
     ready(pdev);
     assert(join_completions == comp_before + 1u && join_result == NW_RES_FAILED && link_losses == loss_before);
+
+    /* R13 P1-01 & P2-03: closed re-registration clears close_obligation_pending from interrupted UP->JOIN
+     * AND clears stale scan_waiting/bss_count even without an active session. */
+    assert(!nw_wifi_connect(ssid, sizeof(ssid) - 1, bssid, NULL, 0));
+    lx_shared_spin_lock(&boundary_lock);
+    close_obligation_pending = true;
+    lx_shared_spin_unlock(&boundary_lock);
+    rtnl_lock(); dev_close(pdev); rtnl_unlock();
+    assert(!netif_running(pdev));
+    ready(pdev);
+    assert(!close_obligation_pending && !join_waiting && ui.operation == 0);
+    bss_count = 1;
+    assert(!nw_wifi_scan(NULL, 0));
+    unsigned scans_r13 = scan_completions;
+    ready(pdev);
+    assert(scan_completions == scans_r13 + 1u && !last_scan_success && !scan_waiting && !bss_count && ui.operation == 0);
+    rtnl_lock(); assert(!dev_open(pdev, NULL)); rtnl_unlock();
 
     /* Cleanly re-authorize once so port_teardown_rx_blocked returns false for subsequent tests. */
     assert(!nw_wifi_control_attach(&session));

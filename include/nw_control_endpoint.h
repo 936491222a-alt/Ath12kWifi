@@ -36,7 +36,7 @@ void nw_wifi_control_writable(uint64_t session);
 /* Worker-side event publication copies a complete encoded message. */
 int nw_wifi_control_publish(uint64_t session, const void *bytes, size_t length);
 int nw_wifi_control_publish_checked(uint64_t session, const void *bytes, size_t length,
-                                    int (*allow)(void *context), void *context);
+                                    int (*allow)(void *context, int commit), void *context);
 void nw_wifi_control_poll(void);
 int nw_wifi_control_pending(void);
 void nw_wifi_control_stats_get(struct nw_control_stats *stats);

@@ -12,6 +12,7 @@
 #include "nw_abi.h"
 
 static struct net_device *primary;
+static DEFINE_SPINLOCK(primary_lock);
 static struct nw_cfg80211_observer observer;
 static uint64_t owner, generation = 1;
 static struct work_struct ready_work;
@@ -44,11 +45,42 @@ int nw_cfg80211_scan_cache_updated(struct net_device *dev, int success) {
 void nw_cfg80211_observe(const struct nw_cfg80211_observer *value) {
   if (value) observer = *value; else memset(&observer, 0, sizeof(observer));
 }
-struct net_device *nw_cfg80211_primary(void) { return primary; }
+struct net_device *nw_cfg80211_primary(void) {
+  lx_shared_spin_lock(&primary_lock);
+  struct net_device *dev = primary;
+  lx_shared_spin_unlock(&primary_lock);
+  return dev;
+}
+struct net_device *nw_cfg80211_primary_get(void) {
+  lx_shared_spin_lock(&primary_lock);
+  struct net_device *dev = primary;
+  if (dev) dev_hold(dev);
+  lx_shared_spin_unlock(&primary_lock);
+  return dev;
+}
+void nw_cfg80211_primary_put(struct net_device *dev) {
+  if (dev) dev_put(dev);
+}
+int nw_cfg80211_is_primary(const struct net_device *dev) {
+  if (!dev) return 0;
+  lx_shared_spin_lock(&primary_lock);
+  int match = (dev == primary) ? 1 : 0;
+  lx_shared_spin_unlock(&primary_lock);
+  return match;
+}
+int nw_cfg80211_is_scanning(void) {
+  int scanning = 0;
+  lx_shared_spin_lock(&primary_lock);
+  struct net_device *dev = primary;
+  if (dev && dev->ieee80211_ptr && dev->ieee80211_ptr->wiphy)
+    scanning = READ_ONCE(wiphy_to_rdev(dev->ieee80211_ptr->wiphy)->scan_req) != NULL ? 1 : 0;
+  lx_shared_spin_unlock(&primary_lock);
+  return scanning;
+}
 int nw_cfg80211_event_begin(struct nw_control_builder *b, void *bytes, size_t size, unsigned operation, int status) {
   return nw_control_begin(b, bytes, size, NW_CONTROL_EVENT, operation, 0, owner, generation, status);
 }
-int nw_cfg80211_event_send_checked(struct nw_control_builder *builder, int (*allow)(void *context), void *context) {
+int nw_cfg80211_event_send_checked(struct nw_control_builder *builder, int (*allow)(void *context, int commit), void *context) {
   struct nw_control_view view;
   if (nw_control_decode(builder->bytes, builder->length, &view)) return -EINVAL;
   if (view.header.session != owner || view.header.generation != generation) return NW_CONTROL_STALE;
@@ -514,21 +546,30 @@ int nw_cfg80211_begin_attempt(void) {
   return result;
 }
 int nw_cfg80211_interface_closed(void) {
-  return (!primary || !netif_running(primary)) ? 1 : 0;
+  lx_shared_spin_lock(&primary_lock);
+  struct net_device *dev = primary;
+  int closed_now = (!dev || !netif_running(dev)) ? 1 : 0;
+  lx_shared_spin_unlock(&primary_lock);
+  return closed_now;
 }
 int nw_cfg80211_set_power(int enabled) {
   nw_cfg80211_scan_cache_discard();
   if (!enabled && observer.before_radio_stop) observer.before_radio_stop();
   if (!primary) {
-    if (!enabled) {
-      radio_enabled = false;
-      generation++;
-      snapshot_free();
-    }
+    radio_enabled = false;
+    generation++;
+    snapshot_free();
     return -ENODEV;
   }
   if (radio_enabled == !!enabled && (!enabled ? !netif_running(primary) : netif_running(primary))) return 0;
   rtnl_lock();
+  if (!primary) {
+    radio_enabled = false;
+    generation++;
+    snapshot_free();
+    rtnl_unlock();
+    return -ENODEV;
+  }
   if (!enabled) { radio_enabled = false; dev_close(primary); }
   generation++; snapshot_free();
   int result = enabled ? dev_open(primary, NULL) : 0;
@@ -556,7 +597,11 @@ int nl80211_init(void) {
 }
 void nl80211_exit(void) {
   nw_wifi_control_shutdown(); cancel_work_sync(&ready_work); snapshot_free();
-  if (primary) { dev_put(primary); primary = NULL; }
+  lx_shared_spin_lock(&primary_lock);
+  struct net_device *old = primary;
+  primary = NULL;
+  lx_shared_spin_unlock(&primary_lock);
+  if (old) dev_put(old);
   owner = 0;
 }
 void nl80211_notify_iface(struct cfg80211_registered_device *rdev, struct wireless_dev *wdev, enum nl80211_commands command) {
@@ -565,12 +610,22 @@ void nl80211_notify_iface(struct cfg80211_registered_device *rdev, struct wirele
     nw_cfg80211_scan_cache_discard();
     generation++;
     snapshot_free();
-    primary = wdev->netdev; dev_hold(primary); queue_work(system_wq, &ready_work);
+    dev_hold(wdev->netdev);
+    lx_shared_spin_lock(&primary_lock);
+    primary = wdev->netdev;
+    lx_shared_spin_unlock(&primary_lock);
+    queue_work(system_wq, &ready_work);
   } else if (command == NL80211_CMD_DEL_INTERFACE && primary == wdev->netdev) {
     cancel_work_sync(&ready_work);
     nw_cfg80211_scan_cache_discard();
     generation++;
-    dev_put(primary); primary = NULL; sa_query_registered = false; snapshot_free();
+    lx_shared_spin_lock(&primary_lock);
+    struct net_device *old = primary;
+    primary = NULL;
+    sa_query_registered = false;
+    lx_shared_spin_unlock(&primary_lock);
+    snapshot_free();
+    if (old) dev_put(old);
   }
 }
 static void simple_event(unsigned operation, int status) {
