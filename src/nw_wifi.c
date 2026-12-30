@@ -144,7 +144,7 @@ void nw_wifi_link_state(char *text, int size) {
   text[0] = 0;
   if (!g_hw || state.state != NW_STA_UP) return;
   struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
-  struct ath12k_dp_link_peer_rate_info info = {};
+  struct ath12k_dp_link_peer_rate_info info = { 0 };
   ath12k_dp_link_peer_get_sta_rate_info_stats(ath12k_ab_to_dp(ar->ab), state.bssid, &info);
   u32 rate = cfg80211_calculate_bitrate(&info.txrate);
   u8 phy = nw_rate_phy_mode(&info.txrate, state.freq_mhz);

@@ -26,15 +26,21 @@ void nw_supplicant_external_eap_assoc(void *context)
   wpa_supplicant_req_auth_timeout(supplicant, 120, 0);
 }
 
-void nw_supplicant_install_pmk(void *context, const uint8_t *pmk, size_t pmk_len, const uint8_t *bssid)
+int nw_supplicant_install_pmk(void *context, const uint8_t *pmk, size_t pmk_len, const uint8_t *bssid)
 {
   struct wpa_supplicant *supplicant = context;
-  if (!supplicant || !supplicant->wpa || !pmk || pmk_len < 32) return;
-  const u8 *peer = (bssid && !is_zero_ether_addr(bssid)) ? bssid : supplicant->bssid;
+  if (!supplicant || !supplicant->wpa || !pmk || pmk_len != 32 || !bssid || is_zero_ether_addr(bssid)) return -1;
   wpa_sm_set_eapol(supplicant->wpa, NULL);
-  wpa_sm_set_pmk(supplicant->wpa, pmk, 32, NULL, peer);
-  wpa_sm_pmksa_cache_add(supplicant->wpa, pmk, 32, NULL, peer, NULL);
+  wpa_sm_set_pmk(supplicant->wpa, pmk, 32, NULL, bssid);
+  wpa_sm_pmksa_cache_add(supplicant->wpa, pmk, 32, NULL, bssid, NULL);
   wpa_supplicant_req_auth_timeout(supplicant, 15, 0);
+  return 0;
+}
+static void reset_external_eap(struct wpa_supplicant *supplicant)
+{
+  if (!supplicant) return;
+  nw_sheng_set_external_eap(supplicant->drv_priv, 0);
+  if (supplicant->wpa) wpa_sm_set_eapol(supplicant->wpa, supplicant->eapol);
 }
 
 static int command(struct wpa_supplicant *supplicant, char *text, int network_id)
@@ -164,6 +170,7 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
   os_snprintf(text, sizeof(text), "SELECT_NETWORK %d", id);
   if (!command(supplicant, text, 0)) return 0;
 fail:
+  reset_external_eap(supplicant);
   forced_memzero(text, sizeof(text));
   os_snprintf(text, sizeof(text), "REMOVE_NETWORK %d", id);
   command(supplicant, text, 0);
@@ -178,6 +185,7 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
   case NW_CONTROL_DISCONNECT_REQUEST:
     /* CoreWiFi/airportd owns network selection; clear the active profile too so
      * wpa_supplicant never runs autonomous full-band scan retries in standby. */
+    reset_external_eap(supplicant);
     result = (fixed_command(supplicant, "DISCONNECT") ||
               fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
     break;
@@ -204,10 +212,12 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
   }
   case NW_CONTROL_POWER_REQUEST: {
     uint32_t state;
-    if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state))
+    if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state)) {
       // Radio power does not select a network. Settings/wifid owns selection.
+      reset_external_eap(supplicant);
       result = (fixed_command(supplicant, "DISCONNECT") ||
                 fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
+    }
     break;
   }
   }

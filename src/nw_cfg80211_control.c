@@ -337,10 +337,23 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
   case NW_CONTROL_SET_PORT: {
     if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTHORIZED, &value) || value > 1) return NW_CONTROL_INVALID;
     if (!primary->ieee80211_ptr->connected) return value ? NW_CONTROL_NOT_READY : NW_CONTROL_OK;
+    const u8 *peer = primary->ieee80211_ptr->u.client.connected_addr;
+    unsigned auth_epoch = 0;
+    if (value) {
+      if (!is_valid_ether_addr(peer)) return NW_CONTROL_NOT_READY;
+      if (!nw_mainline_can_authorize_port(peer, &auth_epoch)) return NW_CONTROL_STALE;
+    }
     if (!rdev->ops->change_station) return NW_CONTROL_UNSUPPORTED;
     struct station_parameters parameters = { .listen_interval = -1, .support_p2p_ps = -1,
       .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = value ? BIT(NL80211_STA_FLAG_AUTHORIZED) : 0 };
-    int result = rdev_change_station(rdev, primary, primary->ieee80211_ptr->u.client.connected_addr, &parameters);
+    int result = rdev_change_station(rdev, primary, peer, &parameters);
+    if (!result && value && !nw_mainline_port_epoch_matches(peer, auth_epoch)) {
+      /* Connection identity changed while rdev_change_station() ran: revoke immediately. */
+      struct station_parameters revoke = { .listen_interval = -1, .support_p2p_ps = -1,
+        .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = 0 };
+      (void)rdev_change_station(rdev, primary, peer, &revoke);
+      return NW_CONTROL_STALE;
+    }
     if (!result && observer.event) observer.event(NW_CONTROL_SET_PORT, value, request);
     return common_error(result);
   }
@@ -351,6 +364,8 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
         nw_control_get_u32(request, NW_CONTROL_ATTR_ETHERTYPE, &protocol) || protocol != ETH_P_PAE ||
         nw_control_get_u32(request, NW_CONTROL_ATTR_NO_ENCRYPT, &no_encrypt) || no_encrypt > 1) return NW_CONTROL_INVALID;
     if (!primary->ieee80211_ptr->connected) return NW_CONTROL_NOT_READY;
+    if (!ether_addr_equal(destination, primary->ieee80211_ptr->u.client.connected_addr)) return NW_CONTROL_INVALID;
+    if (nw_wifi_external_eap_active() && ((const u8 *)payload)[1] != 3) return NW_CONTROL_INVALID;
     if (!rdev->ops->tx_control_port) return NW_CONTROL_UNSUPPORTED;
     u64 cookie = 0;
     int result = rdev_tx_control_port(rdev, primary, payload, length, destination, cpu_to_be16(protocol), no_encrypt, -1, &cookie);
@@ -572,12 +587,36 @@ void nl80211_send_disconnected(struct cfg80211_registered_device *rdev, struct n
   disconnected(dev, dev->ieee80211_ptr->u.client.connected_addr, reason, !from_ap);
 }
 int nw_cfg80211_tx_external_eapol(const uint8_t *destination, const void *payload, size_t length, int no_encrypt) {
-  if (!primary || !destination || !payload || length < 4 || length > 4096) return -EINVAL;
+  if (!destination || !is_valid_ether_addr(destination) || !payload || length < 4 || length > 4096) return -EINVAL;
+  const u8 *eapol = payload;
+  const u16 body_len = get_unaligned_be16(eapol + 2);
+  /* External host EAP client owns EAP-Packet(0), EAPOL-Start(1), and EAPOL-Logoff(2);
+   * EAPOL-Key(3) remains exclusively owned by wpa_supplicant. */
+  if (eapol[1] > 2 || (size_t)body_len > length - 4) return -EINVAL;
+  rtnl_lock();
+  if (!primary || !primary->registered || !primary->ieee80211_ptr || !primary->ieee80211_ptr->wiphy) {
+    rtnl_unlock();
+    return -ENOTCONN;
+  }
   struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);
-  if (!rdev || !rdev->ops->tx_control_port) return -EOPNOTSUPP;
-  if (!primary->ieee80211_ptr->connected) return -ENOTCONN;
-  u64 cookie = 0;
-  return rdev_tx_control_port(rdev, primary, payload, length, destination, cpu_to_be16(ETH_P_PAE), !!no_encrypt, -1, &cookie);
+  if (!rdev || !rdev->ops->tx_control_port) {
+    rtnl_unlock();
+    return -EOPNOTSUPP;
+  }
+  wiphy_lock(&rdev->wiphy);
+  int result;
+  if (!primary->ieee80211_ptr->connected) {
+    result = -ENOTCONN;
+  } else if (!ether_addr_equal(destination, primary->ieee80211_ptr->u.client.connected_addr)) {
+    result = -EINVAL;
+  } else {
+    u64 cookie = 0;
+    result = rdev_tx_control_port(rdev, primary, payload, length, destination,
+                                  cpu_to_be16(ETH_P_PAE), !!no_encrypt, -1, &cookie);
+  }
+  wiphy_unlock(&rdev->wiphy);
+  rtnl_unlock();
+  return result;
 }
 bool cfg80211_rx_control_port(struct net_device *dev, struct sk_buff *skb, bool unencrypted, int link_id) {
   if (dev != primary || !owner || link_id >= 0 || !skb_mac_header_was_set(skb) ||
@@ -588,19 +627,28 @@ bool cfg80211_rx_control_port(struct net_device *dev, struct sk_buff *skb, bool 
    * PF_NDRV socket receives them; keep type 3 (EAPOL-Key) for wpa_supplicant's 4-way handshake. */
   if (nw_wifi_external_eap_active()) {
     u8 hdr4[4];
-    if (skb_copy_bits(skb, 0, hdr4, 4) == 0 && hdr4[1] != 3) {
+    if (skb_copy_bits(skb, 0, hdr4, 4) == 0 && hdr4[1] <= 2) {
+      const u16 body_len = get_unaligned_be16(hdr4 + 2);
+      if (!dev->ieee80211_ptr || !dev->ieee80211_ptr->connected ||
+          !ether_addr_equal(ethernet->h_source, dev->ieee80211_ptr->u.client.connected_addr) ||
+          (size_t)body_len > skb->len - 4)
+        return false;
+      if (!nw_events.rx) return false;
       size_t eth_len = ETH_HLEN + skb->len;
       u8 *eth = kmalloc(eth_len, GFP_ATOMIC);
       if (!eth) return false;
       memcpy(eth, dev->dev_addr, ETH_ALEN);
       memcpy(eth + ETH_ALEN, ethernet->h_source, ETH_ALEN);
       eth[12] = 0x88; eth[13] = 0x8e;
-      if (skb_copy_bits(skb, 0, eth + ETH_HLEN, skb->len) == 0 && nw_events.rx) {
+      bool delivered = false;
+      if (skb_copy_bits(skb, 0, eth + ETH_HLEN, skb->len) == 0) {
         nw_events.rx(eth, eth_len);
         if (nw_events.rx_flush) nw_events.rx_flush();
+        nw_mainline_note_external_eap_frame();
+        delivered = true;
       }
       memzero_explicit(eth, eth_len); kfree(eth);
-      return true;
+      return delivered;
     }
   }
   size_t capacity = skb->len + 192, allocation = capacity + skb->len;
@@ -619,6 +667,9 @@ bool cfg80211_rx_control_port(struct net_device *dev, struct sk_buff *skb, bool 
 void cfg80211_control_port_tx_status(struct wireless_dev *wdev, u64 cookie, const u8 *frame, size_t length, bool ack, gfp_t gfp) {
   (void)gfp;
   if (!primary || wdev != primary->ieee80211_ptr || length < ETH_HLEN || length > 4110) return;
+  /* Under external-EAP ownership, non-EAPOL-Key (types 0/1/2) frames belong to macOS eapolclient;
+   * do not leak their TX status or payload to wpa_supplicant. */
+  if (nw_wifi_external_eap_active() && length >= ETH_HLEN + 4 && frame[ETH_HLEN + 1] <= 2) return;
   size_t capacity = length + 128;
   u8 *bytes = kmalloc(capacity, gfp); struct nw_control_builder b;
   if (!bytes) return;

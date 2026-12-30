@@ -19,6 +19,8 @@ struct sheng_driver {
   unsigned join_frequency;
   int closing, failed, drain_scheduled, scan_active, scan_aborting;
   int external_eap, pmk_set;
+  uint64_t last_pmk_gen, last_pmk_cookie;
+  u8 last_pmk_bssid[ETH_ALEN];
   u8 pending_m1_src[ETH_ALEN];
   u8 pending_m1[512];
   size_t pending_m1_len;
@@ -27,6 +29,8 @@ struct sheng_driver {
 static void sheng_drain(void *context, void *unused);
 static void sheng_read(int fd, void *context, void *unused);
 static void sheng_scan_timeout(void *eloop_ctx, void *timeout_ctx);
+void nw_sheng_report_auth_failure(void *priv);
+static void sheng_report_pmk_ack(void *priv, uint64_t cookie, const u8 *bssid, int status);
 void nw_sheng_wireless_event(void *context, const struct nw_control_view *view);
 static void sheng_abort_scan(struct sheng_driver *driver)
 {
@@ -325,9 +329,16 @@ static int sheng_operstate(void *priv, int state)
   struct sheng_driver *driver = priv;
   /* When macOS eapolclient drives 802.1X, wpa_supplicant's internal eapol_sm is
    * disabled, so eapol_sm_notify_portValid() never triggers set_supp_port().
-   * Mirror WPA_COMPLETED/DISCONNECTED operstate transitions onto SET_PORT here. */
-  if (driver->external_eap)
-    (void)sheng_port(priv, !!state);
+   * Mirror WPA_COMPLETED/DISCONNECTED operstate transitions onto SET_PORT here,
+   * and propagate any port-authorization error instead of swallowing it. */
+  if (driver->external_eap) {
+    int port_rc = sheng_port(priv, !!state);
+    if (port_rc) {
+      wpa_printf(MSG_WARNING, "sheng: external-EAP SET_PORT(%d) failed", !!state);
+      if (state) nw_sheng_report_auth_failure(priv);
+      return port_rc;
+    }
+  }
   return sheng_u32(priv, NW_CONTROL_SET_OPERSTATE, NW_CONTROL_ATTR_OPERSTATE, !!state);
 }
 static int sheng_eapol(void *priv, const u8 *destination, u16 protocol,
@@ -345,13 +356,23 @@ static int sheng_eapol(void *priv, const u8 *destination, u16 protocol,
       nw_control_put_u32(&b, NW_CONTROL_ATTR_NO_ENCRYPT, !!no_encrypt)) return sheng_invalid(&b);
   return sheng_rpc(driver, &b, &reply);
 }
+static void sheng_clear_external_eap_cache(struct sheng_driver *driver)
+{
+  driver->pmk_set = 0;
+  driver->last_pmk_gen = 0;
+  driver->last_pmk_cookie = 0;
+  os_memset(driver->last_pmk_bssid, 0, sizeof(driver->last_pmk_bssid));
+  driver->pending_m1_len = 0;
+  driver->pending_m1_encrypted = 0;
+  forced_memzero(driver->pending_m1, sizeof(driver->pending_m1));
+  os_memset(driver->pending_m1_src, 0, sizeof(driver->pending_m1_src));
+}
 void nw_sheng_set_external_eap(void *priv, int enabled)
 {
   struct sheng_driver *driver = priv;
   if (!driver) return;
   driver->external_eap = !!enabled;
-  driver->pmk_set = 0;
-  driver->pending_m1_len = 0;
+  sheng_clear_external_eap_cache(driver);
 }
 void nw_sheng_report_auth_failure(void *priv)
 {
@@ -364,6 +385,17 @@ void nw_sheng_report_request_failure(void *priv, unsigned operation, int status)
   if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_REPORT_RESULT)) return;
   if (nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, status) ||
       nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, operation)) { sheng_invalid(&b); return; }
+  sheng_rpc(driver, &b, &reply);
+}
+static void sheng_report_pmk_ack(void *priv, uint64_t cookie, const u8 *bssid, int status)
+{
+  struct sheng_driver *driver = priv;
+  u8 bytes[160]; struct nw_control_builder b; struct nw_control_view reply;
+  if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_REPORT_RESULT)) return;
+  if (nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, status) ||
+      nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK) ||
+      nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, cookie) ||
+      (bssid && nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN))) { sheng_invalid(&b); return; }
   sheng_rpc(driver, &b, &reply);
 }
 static int sheng_mgmt(void *priv, const u8 *frame, size_t length, int no_ack,
@@ -471,6 +503,7 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
       event.assoc_reject.resp_ies = ies; event.assoc_reject.resp_ies_len = length;
       wpa_supplicant_event(driver->context, EVENT_ASSOC_REJECT, &event);
     } else {
+      sheng_clear_external_eap_cache(driver);
       os_memcpy(driver->bssid, bssid, ETH_ALEN);
       event.assoc_info.addr = bssid;
       event.assoc_info.resp_ies = ies; event.assoc_info.resp_ies_len = length;
@@ -483,7 +516,7 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
   }
   case NW_CONTROL_DISCONNECTED:
     os_memset(driver->bssid, 0, ETH_ALEN);
-    driver->pmk_set = 0; driver->pending_m1_len = 0;
+    sheng_clear_external_eap_cache(driver);
     event.deauth_info.addr = bssid;
     event.deauth_info.reason_code = sheng_value(view, NW_CONTROL_ATTR_REASON, WLAN_REASON_UNSPECIFIED);
     event.deauth_info.locally_generated = sheng_value(view, NW_CONTROL_ATTR_LOCAL_ONLY, 0);
@@ -497,12 +530,21 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
     event.eapol_rx.link_id = -1;
     if (driver->external_eap) {
       if (event.eapol_rx.data[1] != 3) break;
+      if (is_zero_ether_addr(driver->bssid) || os_memcmp(bssid, driver->bssid, ETH_ALEN) != 0) break;
       if (!driver->pmk_set) {
-        if (event.eapol_rx.data_len <= sizeof(driver->pending_m1)) {
-          os_memcpy(driver->pending_m1_src, bssid, ETH_ALEN);
-          os_memcpy(driver->pending_m1, event.eapol_rx.data, event.eapol_rx.data_len);
-          driver->pending_m1_len = event.eapol_rx.data_len;
-          driver->pending_m1_encrypted = event.eapol_rx.encrypted;
+        /* Only cache structurally valid EAPOL-Key M1 (Pairwise+Ack, no MIC/Install, >= 99 bytes). */
+        if (event.eapol_rx.data_len >= 99 && event.eapol_rx.data_len <= sizeof(driver->pending_m1)) {
+          u16 body_len = WPA_GET_BE16(event.eapol_rx.data + 2);
+          u16 key_info = WPA_GET_BE16(event.eapol_rx.data + 5);
+          int is_m1 = (body_len >= 95) && ((size_t)body_len <= event.eapol_rx.data_len - 4) &&
+                      ((key_info & (WPA_KEY_INFO_KEY_TYPE | WPA_KEY_INFO_ACK)) == (WPA_KEY_INFO_KEY_TYPE | WPA_KEY_INFO_ACK)) &&
+                      ((key_info & (WPA_KEY_INFO_MIC | WPA_KEY_INFO_INSTALL)) == 0);
+          if (is_m1) {
+            os_memcpy(driver->pending_m1_src, bssid, ETH_ALEN);
+            os_memcpy(driver->pending_m1, event.eapol_rx.data, event.eapol_rx.data_len);
+            driver->pending_m1_len = event.eapol_rx.data_len;
+            driver->pending_m1_encrypted = event.eapol_rx.encrypted;
+          }
         }
         break;
       }
@@ -510,20 +552,54 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
     wpa_supplicant_event(driver->context, EVENT_EAPOL_RX, &event); break;
   case NW_CONTROL_SET_PMK: {
     size_t pmk_len = 0;
+    uint64_t cookie = 0;
+    if (nw_control_get_u64(view, NW_CONTROL_ATTR_COOKIE, &cookie) != 0 || cookie == 0) break;
     const u8 *pmk = nw_control_get(view, NW_CONTROL_ATTR_KEY, &pmk_len);
-    if (!pmk || pmk_len < 32) break;
-    nw_supplicant_install_pmk(driver->context, pmk, 32, bssid ? bssid : driver->bssid);
+    if (!driver->external_eap || !pmk || pmk_len != 32 || !bssid ||
+        is_zero_ether_addr(bssid) || is_zero_ether_addr(driver->bssid) ||
+        os_memcmp(bssid, driver->bssid, ETH_ALEN) != 0) {
+      sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_STALE);
+      break;
+    }
+    /* Idempotency on retry: same (generation, BSSID, cookie) re-ACKs without reinstalling;
+     * strictly older cookie on same generation is rejected as stale. */
+    if (driver->pmk_set && driver->last_pmk_gen == driver->generation &&
+        os_memcmp(driver->last_pmk_bssid, bssid, ETH_ALEN) == 0) {
+      if (cookie == driver->last_pmk_cookie) {
+        sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_OK);
+        break;
+      }
+      if (cookie < driver->last_pmk_cookie) {
+        sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_STALE);
+        break;
+      }
+    }
+    if (nw_supplicant_install_pmk(driver->context, pmk, 32, bssid) != 0) {
+      sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_INVALID);
+      break;
+    }
     driver->pmk_set = 1;
+    driver->last_pmk_gen = driver->generation;
+    driver->last_pmk_cookie = cookie;
+    os_memcpy(driver->last_pmk_bssid, bssid, ETH_ALEN);
+    sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_OK);
     if (driver->pending_m1_len >= 4) {
-      union wpa_event_data m1; os_memset(&m1, 0, sizeof(m1));
+      int m1_match = os_memcmp(driver->pending_m1_src, driver->bssid, ETH_ALEN) == 0;
       u8 copy[sizeof(driver->pending_m1)];
       size_t copy_len = driver->pending_m1_len;
+      int encrypted = driver->pending_m1_encrypted;
       u8 src[ETH_ALEN]; os_memcpy(src, driver->pending_m1_src, ETH_ALEN);
       os_memcpy(copy, driver->pending_m1, copy_len);
       driver->pending_m1_len = 0;
-      m1.eapol_rx.src = src; m1.eapol_rx.data = copy; m1.eapol_rx.data_len = copy_len;
-      m1.eapol_rx.encrypted = driver->pending_m1_encrypted; m1.eapol_rx.link_id = -1;
-      wpa_supplicant_event(driver->context, EVENT_EAPOL_RX, &m1);
+      driver->pending_m1_encrypted = 0;
+      forced_memzero(driver->pending_m1, sizeof(driver->pending_m1));
+      os_memset(driver->pending_m1_src, 0, sizeof(driver->pending_m1_src));
+      if (m1_match) {
+        union wpa_event_data m1; os_memset(&m1, 0, sizeof(m1));
+        m1.eapol_rx.src = src; m1.eapol_rx.data = copy; m1.eapol_rx.data_len = copy_len;
+        m1.eapol_rx.encrypted = encrypted; m1.eapol_rx.link_id = -1;
+        wpa_supplicant_event(driver->context, EVENT_EAPOL_RX, &m1);
+      }
       forced_memzero(copy, sizeof(copy));
     }
     break;
