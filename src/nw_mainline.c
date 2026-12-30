@@ -400,10 +400,9 @@ static void ready(struct net_device *dev) {
     notify_reinit_join_fail = join_waiting;
     notify_reinit_loss = !notify_reinit_join_fail &&
                          (status.state == NW_STA_UP || eap_waiting || external_eap_active);
-    if (scan_waiting) {
-      scan_waiting = false;
+    if (scan_waiting || scan_ack_pending)
       notify_reinit_scan_abort = true;
-    }
+    scan_waiting = false;
     scan_ack_pending = false;
     scan_deadline = 0;
     memzero_explicit(&queued_scan, sizeof(queued_scan));
@@ -413,7 +412,7 @@ static void ready(struct net_device *dev) {
       ui_rev++;
     }
     bss_count = 0;
-    memset(bsses, 0, sizeof(bsses));
+    if (bsses) memset(bsses, 0, UI_BSS_MAX * sizeof(*bsses));
     memset(bss_heard, 0, sizeof(bss_heard));
     if (had_session) {
       __atomic_store_n(&port_teardown_rx_blocked, true, __ATOMIC_RELEASE);
