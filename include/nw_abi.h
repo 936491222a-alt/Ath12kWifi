@@ -91,6 +91,7 @@ int nw_wifi_bss_count(void);
 int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success; age_ms is taken at this call: the time since the
                                                                           * network was last heard, sleep included; 0 for the joined one */
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
+int nw_wifi_connect_sae(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen); /* WPA3-Personal SAE-only (no PSK fallback) */
 int nw_wifi_connect_enterprise(const uint8_t *ssid, size_t len, const uint8_t *bssid); /* WPA2-Enterprise with external macOS eapolclient */
 int nw_wifi_set_pmk(const uint8_t *pmk, size_t len); /* 32-byte PMK from eapolclient kCipherKey */
 int nw_wifi_external_eap_active(void);

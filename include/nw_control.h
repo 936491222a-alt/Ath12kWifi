@@ -55,6 +55,7 @@ enum nw_control_attribute {
   NW_CONTROL_ATTR_NO_ACK, NW_CONTROL_ATTR_WAIT, NW_CONTROL_ATTR_NO_CCK,
   NW_CONTROL_ATTR_AUTH_DATA, NW_CONTROL_ATTR_WPA_VERSIONS,
   NW_CONTROL_ATTR_EXTERNAL_EAP,
+  NW_CONTROL_ATTR_SAE_ONLY,
   NW_CONTROL_ATTR_COUNT
 };
 /* Cipher and AKM values are IEEE suite selectors, not wpa_supplicant enums.

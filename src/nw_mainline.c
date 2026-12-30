@@ -43,7 +43,7 @@ static u64 heard_at(unsigned long stamp) {
   for (unsigned i = 0; i < wake_count && wakes[i].since <= stamp; i++) lead = wakes[i].lead;
   return (u64)((s64)stamp + lead);
 }
-struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled, external_eap;
+struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled, external_eap, sae_only;
                    u32 scan_frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX]; u8 scan_frequency_count; };
 static struct ui_request ui;
 static struct ui_request queued_scan;
@@ -700,9 +700,10 @@ int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size
   } else scan_ack_pending = true;
   lx_shared_spin_unlock(&boundary_lock); return 0;
 }
-int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char *password, size_t password_length) {
+static int connect_personal(const u8 *ssid, size_t length, const u8 *address, const char *password, size_t password_length, bool sae_only) {
   if (!ssid || !length || length > 32 || password_length > 64 ||
-      (password && password_length < 8) || (!password && password_length)) return -EINVAL;
+      (password && password_length < 8) || (!password && password_length) ||
+      (sae_only && (!password || password_length < 8))) return -EINVAL;
   lx_shared_spin_lock(&boundary_lock);
   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
   if (radio.pending || teardown_active || join_waiting || eap_waiting ||
@@ -713,7 +714,7 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
   }
   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
   active_scan_unscoped = false; memzero_explicit(&queued_scan, sizeof(queued_scan));
-  memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST;
+  memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST; ui.sae_only = sae_only ? 1 : 0;
   memcpy(ui.ssid, ssid, length); ui.ssid_length = length;
   if (address) { ui.has_bssid = 1; memcpy(ui.bssid, address, ETH_ALEN); }
   /* The Settings list already identifies candidate channels. Limit only the
@@ -733,6 +734,12 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
   join_waiting = true; join_deadline = lx_now_ms() + 30000;
   sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
   lx_shared_spin_unlock(&boundary_lock); return 0;
+}
+int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char *password, size_t password_length) {
+  return connect_personal(ssid, length, address, password, password_length, false);
+}
+int nw_wifi_connect_sae(const u8 *ssid, size_t length, const u8 *address, const char *password, size_t password_length) {
+  return connect_personal(ssid, length, address, password, password_length, true);
 }
 int nw_wifi_connect_enterprise(const u8 *ssid, size_t length, const u8 *address) {
   if (!ssid || !length || length > 32) return -EINVAL;
@@ -1224,6 +1231,7 @@ void nw_mainline_run(void) {
         result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length) ||
           nw_control_put(&b, NW_CONTROL_ATTR_PASSWORD, pending.password, pending.password_length) ||
           (pending.external_eap && nw_control_put_u32(&b, NW_CONTROL_ATTR_EXTERNAL_EAP, 1)) ||
+          (pending.sae_only && nw_control_put_u32(&b, NW_CONTROL_ATTR_SAE_ONLY, 1)) ||
           (pending.frequency && nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, pending.frequency)) ||
           (pending.has_bssid && nw_control_put(&b, NW_CONTROL_ATTR_BSSID, pending.bssid, ETH_ALEN));
       }

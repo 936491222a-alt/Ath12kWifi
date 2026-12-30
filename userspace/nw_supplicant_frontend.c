@@ -100,8 +100,10 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
     os_snprintf(text, sizeof(text), "SET_NETWORK %d bssid " MACSTR, id, MAC2STR(bssid));
     if (command(supplicant, text, 0)) goto fail;
   }
-  uint32_t ext_eap = 0;
+  uint32_t ext_eap = 0, sae_only = 0;
   if (nw_control_get_u32(event, NW_CONTROL_ATTR_EXTERNAL_EAP, &ext_eap)) ext_eap = 0;
+  if (nw_control_get_u32(event, NW_CONTROL_ATTR_SAE_ONLY, &sae_only)) sae_only = 0;
+  if (ext_eap > 1 || sae_only > 1 || (ext_eap && sae_only)) goto fail;
   nw_sheng_set_external_eap(supplicant->drv_priv, ext_eap != 0);
   if (ext_eap) {
     wpa_sm_set_eapol(supplicant->wpa, NULL);
@@ -114,7 +116,14 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
   } else {
     wpa_sm_set_eapol(supplicant->wpa, supplicant->eapol);
     const char *key_mgmt = "NONE";
-    if (password_length == 64 && !hex_pmk) {
+    if (sae_only) {
+      if (!password_length || (password_length == 64 && hex_pmk)) goto fail;
+#ifdef CONFIG_SAE
+      key_mgmt = "SAE";
+#else
+      goto fail;
+#endif
+    } else if (password_length == 64 && !hex_pmk) {
 #ifdef CONFIG_SAE
       key_mgmt = "SAE";
 #else
@@ -155,13 +164,13 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
       }
       forced_memzero(encoded, sizeof(encoded)); forced_memzero(text, sizeof(text));
       if (result) goto fail;
-      os_snprintf(text, sizeof(text), "SET_NETWORK %d proto WPA RSN", id);
+      os_snprintf(text, sizeof(text), "SET_NETWORK %d proto %s", id, sae_only ? "RSN" : "WPA RSN");
       if (command(supplicant, text, 0)) goto fail;
-      os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise CCMP TKIP", id);
+      os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise %s", id, sae_only ? "CCMP" : "CCMP TKIP");
       if (command(supplicant, text, 0)) goto fail;
-      os_snprintf(text, sizeof(text), "SET_NETWORK %d group CCMP TKIP", id);
+      os_snprintf(text, sizeof(text), "SET_NETWORK %d group %s", id, sae_only ? "CCMP" : "CCMP TKIP");
       if (command(supplicant, text, 0)) goto fail;
-      os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
+      os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w %d", id, sae_only ? 2 : 1);
       if (command(supplicant, text, 0)) goto fail;
     }
   }
@@ -186,8 +195,11 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
     /* CoreWiFi/airportd owns network selection; clear the active profile too so
      * wpa_supplicant never runs autonomous full-band scan retries in standby. */
     reset_external_eap(supplicant);
-    result = (fixed_command(supplicant, "DISCONNECT") ||
-              fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
+    {
+      int d_rc = fixed_command(supplicant, "DISCONNECT");
+      int r_rc = fixed_command(supplicant, "REMOVE_NETWORK all");
+      result = (d_rc || r_rc) ? -1 : 0;
+    }
     break;
   case NW_CONTROL_SCAN_REQUEST: {
     size_t length; const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
@@ -215,8 +227,11 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
     if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state)) {
       // Radio power does not select a network. Settings/wifid owns selection.
       reset_external_eap(supplicant);
-      result = (fixed_command(supplicant, "DISCONNECT") ||
-                fixed_command(supplicant, "REMOVE_NETWORK all")) ? -1 : 0;
+      {
+        int d_rc = fixed_command(supplicant, "DISCONNECT");
+        int r_rc = fixed_command(supplicant, "REMOVE_NETWORK all");
+        result = (d_rc || r_rc) ? -1 : 0;
+      }
     }
     break;
   }
