@@ -56,6 +56,7 @@ static u64 eap_deadline;
 static bool eap_waiting;
 static bool external_eap_active;
 static bool external_eap_pmk_valid;
+static bool port_auth_committed;
 static unsigned external_eap_frames_seen;
 enum {
   NW_PMK_NONE = 0,
@@ -431,6 +432,30 @@ int nw_mainline_port_epoch_matches(const uint8_t *bssid, unsigned expected_epoch
   lx_shared_spin_unlock(&boundary_lock);
   return ok;
 }
+int nw_mainline_commit_port_auth(const uint8_t *bssid, unsigned expected_epoch) {
+  if (!bssid || !is_valid_ether_addr(bssid)) return 0;
+  lx_shared_spin_lock(&boundary_lock);
+  int ok = !stopping && !radio.pending && !teardown_active &&
+           ui.operation != NW_CONTROL_JOIN_REQUEST &&
+           ui.operation != NW_CONTROL_DISCONNECT_REQUEST &&
+           pmk_port_auth_allowed_locked() &&
+           (!external_eap_active || pmk_auth_gen == pending_auth_pmk_gen) &&
+           status.state == NW_STA_KEYS &&
+           epoch == expected_epoch &&
+           is_valid_ether_addr(status.bssid) &&
+           ether_addr_equal(status.bssid, bssid);
+  if (ok) {
+    join_waiting = false;
+    eap_waiting = false;
+    eap_deadline = 0;
+    status.state = NW_STA_UP;
+    status.result = NW_RES_OK;
+    port_auth_committed = true;
+    sync_p2p_coex_locked();
+  }
+  lx_shared_spin_unlock(&boundary_lock);
+  return ok;
+}
 static void queue_disconnect_locked(void) {
   /* Teardown preempts any pending scan request so failures/deauth never drop DISCONNECT. */
   if (ui.operation == NW_CONTROL_JOIN_REQUEST || ui.operation == NW_CONTROL_DISCONNECT_REQUEST) return;
@@ -454,6 +479,7 @@ static void clear_connection(unsigned state) {
   eap_waiting = false;
   eap_deadline = 0;
   external_eap_frames_seen = 0;
+  port_auth_committed = false;
   if (state <= NW_STA_IDLE || state == NW_STA_OFF) {
     __atomic_store_n(&external_eap_active, false, __ATOMIC_RELEASE);
     external_eap_pmk_valid = false;
@@ -515,6 +541,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     external_eap_frames_seen = 0;
     external_eap_pmk_valid = false;
     pending_auth_pmk_gen = 0;
+    port_auth_committed = false;
     clear_pending_pmk_locked();
     const void *address = nw_control_get(view, NW_CONTROL_ATTR_BSSID, &length);
     if (address && length == ETH_ALEN) memcpy(status.bssid, address, ETH_ALEN);
@@ -536,10 +563,34 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   }
   case NW_CONTROL_SET_PORT:
     if (result) {
-      if (status.state == NW_STA_KEYS && is_valid_ether_addr(status.bssid)) {
-        if (!pmk_port_auth_allowed_locked()) {
+      if (status.state == NW_STA_UP && port_auth_committed) {
+        port_auth_committed = false;
+        if (!pmk_port_auth_allowed_locked() ||
+            (external_eap_active && pmk_auth_gen != pending_auth_pmk_gen)) {
+          queue_disconnect_locked();
+          clear_connection(NW_STA_IDLE); status.result = NW_RES_FAILED; epoch++;
+          sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
           lx_shared_spin_unlock(&boundary_lock);
-          lx_log(4, "wifi: ignored stale 802.1X SET_PORT(1) after PMK clear");
+          lx_log(4, "wifi: revoked committed 802.1X SET_PORT(1) after PMK gen change");
+          if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+          return;
+        }
+        bool was_ext_eap = external_eap_active;
+        lx_shared_spin_unlock(&boundary_lock);
+        if (was_ext_eap) lx_log(6, "wifi: 802.1X port authorized (NW_STA_UP)");
+        if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK);
+        return;
+      }
+      if (status.state == NW_STA_KEYS && is_valid_ether_addr(status.bssid)) {
+        if (!pmk_port_auth_allowed_locked() ||
+            (external_eap_active && pending_auth_pmk_gen != 0 && pmk_auth_gen != pending_auth_pmk_gen)) {
+          bool notify_loss = external_eap_active || eap_waiting;
+          queue_disconnect_locked();
+          clear_connection(NW_STA_IDLE); status.result = NW_RES_FAILED; epoch++;
+          sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
+          lx_shared_spin_unlock(&boundary_lock);
+          lx_log(4, "wifi: rejected stale 802.1X SET_PORT(1); aborting session fail-closed");
+          if (notify_loss && nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
           return;
         }
         bool was_ext_eap = external_eap_active;
@@ -676,6 +727,7 @@ int nw_mainline_init(void) {
   eap_waiting = false; eap_deadline = 0;
   __atomic_store_n(&external_eap_active, false, __ATOMIC_RELEASE);
   external_eap_pmk_valid = false;
+  port_auth_committed = false;
   pmk_auth_gen = 0;
   pending_auth_pmk_gen = 0;
   clear_pending_pmk_locked();

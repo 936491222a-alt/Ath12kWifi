@@ -355,8 +355,8 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
     struct station_parameters parameters = { .listen_interval = -1, .support_p2p_ps = -1,
       .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = value ? BIT(NL80211_STA_FLAG_AUTHORIZED) : 0 };
     int result = rdev_change_station(rdev, primary, peer, &parameters);
-    if (!result && value && !nw_mainline_port_epoch_matches(peer, auth_epoch)) {
-      /* Connection identity changed while rdev_change_station() ran: revoke immediately. */
+    if (!result && value && !nw_mainline_commit_port_auth(peer, auth_epoch)) {
+      /* Connection identity or PMK auth generation changed while rdev_change_station() ran: revoke immediately. */
       struct station_parameters revoke = { .listen_interval = -1, .support_p2p_ps = -1,
         .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = 0 };
       int revoke_rc = rdev_change_station(rdev, primary, peer, &revoke);

@@ -24,4 +24,5 @@ int nw_cfg80211_tx_external_eapol(const uint8_t *destination, const void *payloa
 void nw_mainline_note_external_eap_frame(void);
 int nw_mainline_can_authorize_port(const uint8_t *bssid, unsigned *epoch_out);
 int nw_mainline_port_epoch_matches(const uint8_t *bssid, unsigned expected_epoch);
+int nw_mainline_commit_port_auth(const uint8_t *bssid, unsigned expected_epoch);
 #endif
