@@ -341,7 +341,9 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
     unsigned auth_epoch = 0;
     if (value) {
       if (!is_valid_ether_addr(peer)) return NW_CONTROL_NOT_READY;
-      if (!nw_mainline_can_authorize_port(peer, &auth_epoch)) return NW_CONTROL_STALE;
+      int port_check = nw_mainline_can_authorize_port(peer, &auth_epoch);
+      if (port_check == 2) return NW_CONTROL_OK;
+      if (port_check != 1) return NW_CONTROL_STALE;
     }
     if (!rdev->ops->change_station) return NW_CONTROL_UNSUPPORTED;
     struct station_parameters parameters = { .listen_interval = -1, .support_p2p_ps = -1,

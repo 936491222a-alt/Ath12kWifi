@@ -375,18 +375,29 @@ void nw_mainline_note_external_eap_frame(void) {
     external_eap_frames_seen++;
   lx_shared_spin_unlock(&boundary_lock);
 }
+/* Return values for nw_mainline_can_authorize_port():
+ *  0 = stale / invalid state (reject with NW_CONTROL_STALE)
+ *  1 = eligible to authorize (NW_STA_KEYS, matching BSSID; *epoch_out set)
+ *  2 = already authorized for this exact BSSID in NW_STA_UP (idempotent no-op)
+ */
 int nw_mainline_can_authorize_port(const uint8_t *bssid, unsigned *epoch_out) {
   if (!bssid || !is_valid_ether_addr(bssid)) return 0;
   lx_shared_spin_lock(&boundary_lock);
-  int ok = !stopping && !radio.pending && !teardown_active &&
-           ui.operation != NW_CONTROL_JOIN_REQUEST &&
-           ui.operation != NW_CONTROL_DISCONNECT_REQUEST &&
-           status.state == NW_STA_KEYS &&
-           is_valid_ether_addr(status.bssid) &&
-           ether_addr_equal(status.bssid, bssid);
-  if (ok && epoch_out) *epoch_out = epoch;
+  int rc = 0;
+  if (!stopping && !radio.pending && !teardown_active &&
+      ui.operation != NW_CONTROL_JOIN_REQUEST &&
+      ui.operation != NW_CONTROL_DISCONNECT_REQUEST &&
+      is_valid_ether_addr(status.bssid) &&
+      ether_addr_equal(status.bssid, bssid)) {
+    if (status.state == NW_STA_KEYS) {
+      rc = 1;
+      if (epoch_out) *epoch_out = epoch;
+    } else if (status.state == NW_STA_UP) {
+      rc = 2;
+    }
+  }
   lx_shared_spin_unlock(&boundary_lock);
-  return ok;
+  return rc;
 }
 int nw_mainline_port_epoch_matches(const uint8_t *bssid, unsigned expected_epoch) {
   if (!bssid || !is_valid_ether_addr(bssid)) return 0;
@@ -694,7 +705,7 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
       (password && password_length < 8) || (!password && password_length)) return -EINVAL;
   lx_shared_spin_lock(&boundary_lock);
   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
-  if (radio.pending || teardown_active ||
+  if (radio.pending || teardown_active || join_waiting || eap_waiting ||
       ui.operation == NW_CONTROL_DISCONNECT_REQUEST ||
       ui.operation == NW_CONTROL_JOIN_REQUEST) {
     lx_shared_spin_unlock(&boundary_lock);
@@ -727,7 +738,7 @@ int nw_wifi_connect_enterprise(const u8 *ssid, size_t length, const u8 *address)
   if (!ssid || !length || length > 32) return -EINVAL;
   lx_shared_spin_lock(&boundary_lock);
   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
-  if (radio.pending || teardown_active ||
+  if (radio.pending || teardown_active || join_waiting || eap_waiting ||
       ui.operation == NW_CONTROL_DISCONNECT_REQUEST ||
       ui.operation == NW_CONTROL_JOIN_REQUEST) {
     lx_shared_spin_unlock(&boundary_lock);
