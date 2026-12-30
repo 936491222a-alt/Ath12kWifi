@@ -335,7 +335,12 @@ static int sheng_operstate(void *priv, int state)
     int port_rc = sheng_port(priv, !!state);
     if (port_rc) {
       wpa_printf(MSG_WARNING, "sheng: external-EAP SET_PORT(%d) failed", !!state);
-      if (state) nw_sheng_report_auth_failure(priv);
+      if (state) {
+        nw_sheng_report_auth_failure(priv);
+        return port_rc;
+      }
+      /* Fail-closed on port close: still notify SET_OPERSTATE(0) before returning error. */
+      (void)sheng_u32(priv, NW_CONTROL_SET_OPERSTATE, NW_CONTROL_ATTR_OPERSTATE, 0);
       return port_rc;
     }
   }

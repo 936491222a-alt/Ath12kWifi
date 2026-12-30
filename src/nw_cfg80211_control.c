@@ -336,7 +336,10 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
   }
   case NW_CONTROL_SET_PORT: {
     if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTHORIZED, &value) || value > 1) return NW_CONTROL_INVALID;
-    if (!primary->ieee80211_ptr->connected) return value ? NW_CONTROL_NOT_READY : NW_CONTROL_OK;
+    if (!primary->ieee80211_ptr->connected) {
+      if (!value && observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
+      return value ? NW_CONTROL_NOT_READY : NW_CONTROL_OK;
+    }
     const u8 *peer = primary->ieee80211_ptr->u.client.connected_addr;
     unsigned auth_epoch = 0;
     if (value) {
@@ -345,7 +348,10 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
       if (port_check == 2) return NW_CONTROL_OK;
       if (port_check != 1) return NW_CONTROL_STALE;
     }
-    if (!rdev->ops->change_station) return NW_CONTROL_UNSUPPORTED;
+    if (!rdev->ops->change_station) {
+      if (!value && observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
+      return NW_CONTROL_UNSUPPORTED;
+    }
     struct station_parameters parameters = { .listen_interval = -1, .support_p2p_ps = -1,
       .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = value ? BIT(NL80211_STA_FLAG_AUTHORIZED) : 0 };
     int result = rdev_change_station(rdev, primary, peer, &parameters);
@@ -353,10 +359,21 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
       /* Connection identity changed while rdev_change_station() ran: revoke immediately. */
       struct station_parameters revoke = { .listen_interval = -1, .support_p2p_ps = -1,
         .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = 0 };
-      (void)rdev_change_station(rdev, primary, peer, &revoke);
+      int revoke_rc = rdev_change_station(rdev, primary, peer, &revoke);
+      if (revoke_rc)
+        lx_log(3, "wifi: SET_PORT(1) rollback revoke failed (%d); forcing local teardown", revoke_rc);
+      if (observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
       return NW_CONTROL_STALE;
     }
-    if (!result && observer.event) observer.event(NW_CONTROL_SET_PORT, value, request);
+    if (!value) {
+      /* Fail-closed: always revoke local authorization, advance epoch, and queue teardown
+       * even when lower rdev_change_station() returns an error on port close. */
+      if (result)
+        lx_log(3, "wifi: SET_PORT(0) lower revoke failed (%d); forcing local port close", result);
+      if (observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
+    } else if (!result && observer.event) {
+      observer.event(NW_CONTROL_SET_PORT, value, request);
+    }
     return common_error(result);
   }
   case NW_CONTROL_TX_EAPOL: {
