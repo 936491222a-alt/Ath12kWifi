@@ -36,6 +36,19 @@ int nw_supplicant_install_pmk(void *context, const uint8_t *pmk, size_t pmk_len,
   wpa_supplicant_req_auth_timeout(supplicant, 15, 0);
   return 0;
 }
+int nw_supplicant_clear_pmk(void *context, const uint8_t *bssid)
+{
+  struct wpa_supplicant *supplicant = context;
+  if (!supplicant || !supplicant->wpa || !bssid || is_zero_ether_addr(bssid)) return -1;
+  /* Clear cur_pmksa before flushing PMKSA cache so wpa_sm_pmksa_free_cb()
+   * does not trigger a spurious deauth during 802.1X re-authentication. */
+  wpa_sm_aborted_cached(supplicant->wpa);
+  wpa_sm_pmksa_cache_flush(supplicant->wpa, NULL);
+  wpa_sm_drop_sa(supplicant->wpa);
+  if (supplicant->wpa_state < WPA_COMPLETED)
+    wpa_supplicant_req_auth_timeout(supplicant, 120, 0);
+  return 0;
+}
 static void reset_external_eap(struct wpa_supplicant *supplicant)
 {
   if (!supplicant) return;

@@ -55,6 +55,8 @@ modes = (
     "wpa3-sae",
     "wpa3-transition",
     "wpa3-transition-pmk",
+    "external-eap",
+    "external-eap-pmk-clear",
     "wpa2-marks",
     "wpa3-sae-marks",
     "open",

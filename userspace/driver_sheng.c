@@ -18,7 +18,7 @@ struct sheng_driver {
   unsigned references;
   unsigned join_frequency;
   int closing, failed, drain_scheduled, scan_active, scan_aborting;
-  int external_eap, pmk_set;
+  int external_eap, pmk_set, port_authorized;
   uint64_t last_pmk_gen, last_pmk_cookie;
   u8 last_pmk_bssid[ETH_ALEN];
   u8 pending_m1_src[ETH_ALEN];
@@ -322,26 +322,38 @@ static int sheng_set_key(void *priv, struct wpa_driver_set_key_params *parameter
 }
 static int sheng_port(void *priv, int authorized)
 {
-  return sheng_u32(priv, NW_CONTROL_SET_PORT, NW_CONTROL_ATTR_AUTHORIZED, !!authorized);
+  struct sheng_driver *driver = priv;
+  int rc = sheng_u32(priv, NW_CONTROL_SET_PORT, NW_CONTROL_ATTR_AUTHORIZED, !!authorized);
+  if (driver) {
+    if (!rc) driver->port_authorized = !!authorized;
+    else if (!authorized) driver->port_authorized = 0;
+  }
+  return rc;
 }
 static int sheng_operstate(void *priv, int state)
 {
   struct sheng_driver *driver = priv;
   /* When macOS eapolclient drives 802.1X, wpa_supplicant's internal eapol_sm is
    * disabled, so eapol_sm_notify_portValid() never triggers set_supp_port().
-   * Mirror WPA_COMPLETED/DISCONNECTED operstate transitions onto SET_PORT here,
-   * and propagate any port-authorization error instead of swallowing it. */
+   * Mirror WPA_COMPLETED authorization onto SET_PORT(1), and only mirror
+   * SET_OPERSTATE(0) -> SET_PORT(0) when revoking a previously authorized port
+   * (never on initial WPA_ASSOCIATED before EAP completes). */
   if (driver->external_eap) {
-    int port_rc = sheng_port(priv, !!state);
-    if (port_rc) {
-      wpa_printf(MSG_WARNING, "sheng: external-EAP SET_PORT(%d) failed", !!state);
-      if (state) {
+    if (state) {
+      int port_rc = sheng_port(priv, 1);
+      if (port_rc) {
+        wpa_printf(MSG_WARNING, "sheng: external-EAP SET_PORT(1) failed");
         nw_sheng_report_auth_failure(priv);
         return port_rc;
       }
-      /* Fail-closed on port close: still notify SET_OPERSTATE(0) before returning error. */
-      (void)sheng_u32(priv, NW_CONTROL_SET_OPERSTATE, NW_CONTROL_ATTR_OPERSTATE, 0);
-      return port_rc;
+    } else if (driver->port_authorized) {
+      int port_rc = sheng_port(priv, 0);
+      if (port_rc) {
+        wpa_printf(MSG_WARNING, "sheng: external-EAP SET_PORT(0) failed");
+        /* Fail-closed on port close: still notify SET_OPERSTATE(0) before returning error. */
+        (void)sheng_u32(priv, NW_CONTROL_SET_OPERSTATE, NW_CONTROL_ATTR_OPERSTATE, 0);
+        return port_rc;
+      }
     }
   }
   return sheng_u32(priv, NW_CONTROL_SET_OPERSTATE, NW_CONTROL_ATTR_OPERSTATE, !!state);
@@ -364,6 +376,7 @@ static int sheng_eapol(void *priv, const u8 *destination, u16 protocol,
 static void sheng_clear_external_eap_cache(struct sheng_driver *driver)
 {
   driver->pmk_set = 0;
+  driver->port_authorized = 0;
   driver->last_pmk_gen = 0;
   driver->last_pmk_cookie = 0;
   os_memset(driver->last_pmk_bssid, 0, sizeof(driver->last_pmk_bssid));
@@ -558,17 +571,28 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
   case NW_CONTROL_SET_PMK: {
     size_t pmk_len = 0;
     uint64_t cookie = 0;
+    uint32_t key_flags = 0;
     if (nw_control_get_u64(view, NW_CONTROL_ATTR_COOKIE, &cookie) != 0 || cookie == 0) break;
+    int flags_rc = nw_control_get_u32(view, NW_CONTROL_ATTR_KEY_FLAGS, &key_flags);
+    if (flags_rc != 0 && nw_control_get(view, NW_CONTROL_ATTR_KEY_FLAGS, &pmk_len) != NULL) {
+      sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_INVALID);
+      break;
+    }
+    if (!flags_rc && (key_flags & ~NW_CONTROL_KEY_DELETE)) {
+      sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_INVALID);
+      break;
+    }
+    int clear_req = !flags_rc && (key_flags & NW_CONTROL_KEY_DELETE);
     const u8 *pmk = nw_control_get(view, NW_CONTROL_ATTR_KEY, &pmk_len);
-    if (!driver->external_eap || !pmk || pmk_len != 32 || !bssid ||
+    if (!driver->external_eap || !bssid ||
         is_zero_ether_addr(bssid) || is_zero_ether_addr(driver->bssid) ||
         os_memcmp(bssid, driver->bssid, ETH_ALEN) != 0) {
       sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_STALE);
       break;
     }
-    /* Idempotency on retry: same (generation, BSSID, cookie) re-ACKs without reinstalling;
-     * strictly older cookie on same generation is rejected as stale. */
-    if (driver->pmk_set && driver->last_pmk_gen == driver->generation &&
+    /* Monotonic cookie check across both PMK set and PMK clear on (generation, BSSID):
+     * exact retry re-ACKs idempotently; strictly older cookie is rejected as stale. */
+    if (driver->last_pmk_cookie != 0 && driver->last_pmk_gen == driver->generation &&
         os_memcmp(driver->last_pmk_bssid, bssid, ETH_ALEN) == 0) {
       if (cookie == driver->last_pmk_cookie) {
         sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_OK);
@@ -578,6 +602,30 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
         sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_STALE);
         break;
       }
+    }
+    if (clear_req) {
+      if (pmk_len != 0) {
+        sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_INVALID);
+        break;
+      }
+      if (nw_supplicant_clear_pmk(driver->context, bssid) != 0) {
+        sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_DRIVER_FAILED);
+        break;
+      }
+      driver->pmk_set = 0;
+      driver->last_pmk_gen = driver->generation;
+      driver->last_pmk_cookie = cookie;
+      os_memcpy(driver->last_pmk_bssid, bssid, ETH_ALEN);
+      driver->pending_m1_len = 0;
+      driver->pending_m1_encrypted = 0;
+      forced_memzero(driver->pending_m1, sizeof(driver->pending_m1));
+      os_memset(driver->pending_m1_src, 0, sizeof(driver->pending_m1_src));
+      sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_OK);
+      break;
+    }
+    if (!pmk || pmk_len != 32) {
+      sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_STALE);
+      break;
     }
     if (nw_supplicant_install_pmk(driver->context, pmk, 32, bssid) != 0) {
       sheng_report_pmk_ack(driver, cookie, bssid, NW_CONTROL_INVALID);

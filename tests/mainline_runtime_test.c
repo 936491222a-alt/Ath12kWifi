@@ -35,11 +35,11 @@ static void enable_preemption(void) { assert(preemption_depth); preemption_depth
 static struct ieee80211_hw *expected_hw;
 static unsigned reads, releases, receives, wireless_events;
 static bool fail_allocation;
-static u8 ethernet[1600], last_wireless[8192];
-static size_t last_wireless_length;
+static u8 ethernet[1600], last_wireless[8192], last_set_pmk[256];
+static size_t last_wireless_length, last_set_pmk_length;
 static u8 last_scan_request[512];
 static size_t last_scan_request_length;
-static unsigned scan_requests_sent;
+static unsigned scan_requests_sent, set_pmk_events_sent;
 static struct { void *allocation, *stack[8]; size_t length; int depth; } live[4096];
 static void *allocate(size_t length) {
   if (fail_allocation) return NULL;
@@ -78,6 +78,9 @@ static int transport_send(void *context, uint64_t owner, const void *bytes, size
   }
   if (view.header.operation == NW_CONTROL_SCAN_REQUEST) {
     assert(length <= sizeof(last_scan_request)); memcpy(last_scan_request, bytes, length); last_scan_request_length = length; scan_requests_sent++;
+  }
+  if (view.header.operation == NW_CONTROL_SET_PMK) {
+    assert(length <= sizeof(last_set_pmk)); memcpy(last_set_pmk, bytes, length); last_set_pmk_length = length; set_pmk_events_sent++;
   }
   return NW_CONTROL_SEND_OK;
 }
@@ -2104,6 +2107,177 @@ static void awdl_hwdp_ba_session_regression(void) {
   nw_awdl_bridge_register_hw_dp(NULL, NULL);
 }
 
+static void external_eap_operstate_and_pmk_clear_regression(void) {
+  const struct nw_wifi_events callbacks = { .connect_done = joined, .link_lost = lost_link };
+  nw_wifi_set_events(&callbacks);
+  uint64_t session;
+  assert(!nw_wifi_control_attach(&session));
+  u8 info_bytes[64]; struct nw_control_builder info;
+  assert(!nw_control_begin(&info, info_bytes, sizeof(info_bytes), NW_CONTROL_REQUEST, NW_CONTROL_INFO, 1, session, 0, 0));
+  assert(!nw_wifi_control_receive(session, info.length, copy_message, info_bytes));
+  nw_wifi_control_poll(); lx_pump();
+
+  const u8 ssid[] = "corp-8021x", bssid[] = {2, 0x11, 0x22, 0x33, 0x44, 0x55};
+  const u8 pmk1[32] = {0x11, 0x22, 0x33, 0x44};
+  const u8 pmk2[32] = {0x55, 0x66, 0x77, 0x88};
+  const u8 zero32[32] = {0};
+
+  /* Invalid clear/set calls fail closed before association. */
+  assert(nw_wifi_set_pmk(pmk1, 0) == -EINVAL);
+  assert(nw_wifi_set_pmk(NULL, 32) == -EINVAL);
+  assert(nw_wifi_set_pmk(NULL, 0) == -ENOTCONN);
+
+  /* P1-01: Enter NW_STA_KEYS with external_eap_active=1 (eap_waiting=true).
+   * Pre-authorization SET_OPERSTATE(0) / SET_PORT(0) (as emitted by wpa_supplicant 2.12
+   * entering WPA_ASSOCIATED) MUST NOT disconnect the EAP session! */
+  unsigned joins0 = join_completions, losses0 = link_losses;
+  assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
+  nw_mainline_run();
+  u8 bytes[256]; struct nw_control_builder b; struct nw_control_view view;
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+  assert(status.state == NW_STA_KEYS && eap_waiting && join_completions == joins0 + 1);
+
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_SET_OPERSTATE, 0, session, 1, 0));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_SET_OPERSTATE, 0, &view);
+  assert(status.state == NW_STA_KEYS && eap_waiting && link_losses == losses0);
+
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_SET_PORT, 0, session, 1, 0));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_SET_PORT, 0, &view);
+  assert(status.state == NW_STA_KEYS && eap_waiting && link_losses == losses0);
+
+  /* P1-02 (1) QUEUED state: PMK queued then cleared before nw_mainline_run() scrubs PMK and sends KEY_DELETE. */
+  nw_mainline_note_external_eap_frame();
+  unsigned pmk_sent0 = set_pmk_events_sent;
+  assert(!nw_wifi_set_pmk(pmk1, 32));
+  assert(pending_pmk_state == NW_PMK_QUEUED && !memcmp(pending_pmk, pmk1, 32));
+  assert(!nw_wifi_set_pmk(NULL, 0));
+  assert(pending_pmk_state == NW_PMK_CLEAR_QUEUED && !memcmp(pending_pmk, zero32, 32));
+  assert(nw_mainline_pending() && nw_mainline_next_wait_ms(1000) == 0);
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(set_pmk_events_sent == pmk_sent0 + 1 && pending_pmk_state == NW_PMK_CLEAR_INFLIGHT);
+  assert(!nw_control_decode(last_set_pmk, last_set_pmk_length, &view));
+  uint32_t kflags = 0; uint64_t rev_clear1 = 0; size_t klen = 99;
+  assert(!nw_control_get_u32(&view, NW_CONTROL_ATTR_KEY_FLAGS, &kflags) && kflags == NW_CONTROL_KEY_DELETE);
+  assert(!nw_control_get(&view, NW_CONTROL_ATTR_KEY, &klen) && klen == 0);
+  assert(!nw_control_get_u64(&view, NW_CONTROL_ATTR_COOKIE, &rev_clear1) && rev_clear1 > 0);
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 1, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK));
+  assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_clear1));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_OK, &view);
+  assert(pending_pmk_state == NW_PMK_NONE);
+
+  /* P1-02 (2 & 4) INFLIGHT + DELAYED ACK: clear while INFLIGHT advances cookie; late ACK for old cookie is ignored. */
+  assert(!nw_wifi_set_pmk(pmk1, 32));
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(set_pmk_events_sent == pmk_sent0 + 2 && pending_pmk_state == NW_PMK_INFLIGHT);
+  assert(!nw_control_decode(last_set_pmk, last_set_pmk_length, &view));
+  uint64_t rev_inflight = 0;
+  assert(!nw_control_get_u64(&view, NW_CONTROL_ATTR_COOKIE, &rev_inflight) && rev_inflight > rev_clear1);
+  assert(!nw_wifi_set_pmk(NULL, 0));
+  assert(pending_pmk_state == NW_PMK_CLEAR_QUEUED && !memcmp(pending_pmk, zero32, 32));
+  /* Delayed ACK for old inflight rev MUST be ignored while CLEAR_QUEUED. */
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 2, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK));
+  assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_inflight));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_OK, &view);
+  assert(pending_pmk_state == NW_PMK_CLEAR_QUEUED);
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(set_pmk_events_sent == pmk_sent0 + 3 && pending_pmk_state == NW_PMK_CLEAR_INFLIGHT);
+  assert(!nw_control_decode(last_set_pmk, last_set_pmk_length, &view));
+  uint64_t rev_clear2 = 0;
+  assert(!nw_control_get_u32(&view, NW_CONTROL_ATTR_KEY_FLAGS, &kflags) && kflags == NW_CONTROL_KEY_DELETE);
+  assert(!nw_control_get_u64(&view, NW_CONTROL_ATTR_COOKIE, &rev_clear2) && rev_clear2 > rev_inflight);
+  /* Late ACK for old rev_inflight while CLEAR_INFLIGHT is active MUST ALSO be ignored. */
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 3, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK));
+  assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_inflight));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_OK, &view);
+  assert(pending_pmk_state == NW_PMK_CLEAR_INFLIGHT);
+  /* Real ACK for rev_clear2 completes the clear. */
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 4, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK));
+  assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_clear2));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_OK, &view);
+  assert(pending_pmk_state == NW_PMK_NONE);
+
+  /* P1-02 (3) INSTALLED -> SET_PMK(pmk2) -> ACK -> SET_PORT(1) -> NW_STA_UP -> clear PMK. */
+  assert(!nw_wifi_set_pmk(pmk2, 32));
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(!nw_control_decode(last_set_pmk, last_set_pmk_length, &view));
+  uint64_t rev_set2 = 0;
+  assert(!nw_control_get_u64(&view, NW_CONTROL_ATTR_COOKIE, &rev_set2) && rev_set2 > rev_clear2);
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 5, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK));
+  assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_set2));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_OK, &view);
+  assert(pending_pmk_state == NW_PMK_NONE);
+
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_SET_PORT, 0, session, 1, 0));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_SET_PORT, 1, &view);
+  assert(status.state == NW_STA_UP && !eap_waiting && join_completions == joins0 + 2);
+
+  /* Clear while NW_STA_UP sends KEY_DELETE; STALE NACK on clear aborts fail-closed. */
+  assert(!nw_wifi_set_pmk(NULL, 0));
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(!nw_control_decode(last_set_pmk, last_set_pmk_length, &view));
+  uint64_t rev_clear3 = 0;
+  assert(!nw_control_get_u32(&view, NW_CONTROL_ATTR_KEY_FLAGS, &kflags) && kflags == NW_CONTROL_KEY_DELETE);
+  assert(!nw_control_get_u64(&view, NW_CONTROL_ATTR_COOKIE, &rev_clear3) && rev_clear3 > rev_set2);
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_REPORT_RESULT, 6, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SET_PMK));
+  assert(!nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, rev_clear3));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_REPORT_RESULT, NW_CONTROL_STALE, &view);
+  assert(status.state == NW_STA_IDLE && link_losses == losses0 + 1 && last_link_loss_reason == WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
+
+  /* P1-01 post-authorization revocation: once NW_STA_UP is reached, SET_PORT(0) disconnects fail-closed. */
+  nw_wifi_disconnect(); nw_mainline_run();
+  assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
+  nw_mainline_run();
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+  assert(status.state == NW_STA_KEYS && eap_waiting);
+  event(NW_CONTROL_SET_PORT, 1, &view);
+  assert(status.state == NW_STA_UP && !eap_waiting);
+  event(NW_CONTROL_SET_PORT, 0, &view);
+  assert(status.state == NW_STA_IDLE && link_losses == losses0 + 2 && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+
+  /* Also verify post-authorization SET_OPERSTATE(0) disconnects fail-closed in external_eap mode. */
+  nw_wifi_disconnect(); nw_mainline_run();
+  assert(!nw_wifi_connect_enterprise(ssid, sizeof(ssid) - 1, bssid));
+  nw_mainline_run();
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_ASSOC_RESULT, 0, session, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, 0));
+  assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, bssid, ETH_ALEN));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180));
+  assert(!nw_control_decode(bytes, b.length, &view));
+  event(NW_CONTROL_ASSOC_RESULT, 0, &view);
+  event(NW_CONTROL_SET_PORT, 1, &view);
+  assert(status.state == NW_STA_UP && !eap_waiting);
+  event(NW_CONTROL_SET_OPERSTATE, 0, &view);
+  assert(status.state == NW_STA_IDLE && link_losses == losses0 + 3 && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+
+  nw_wifi_disconnect(); nw_mainline_run();
+  nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump();
+}
+
 int main(void) {
   lx_plat = &platform; lx_root_init();
   fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
@@ -2157,7 +2331,7 @@ int main(void) {
   assert(starts == 1 && interfaces == 1);
   assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);
   assert(!nw_cfg80211_set_power(1)); assert(netif_running(dev) && interfaces == 1 && starts == 2);
-  data_boundary(dev); power_and_scan_ordering(dev); join_channel_hint(); join_completion_and_signal(); notification_boundary(dev);
+  data_boundary(dev); power_and_scan_ordering(dev); join_channel_hint(); join_completion_and_signal(); external_eap_operstate_and_pmk_clear_regression(); notification_boundary(dev);
   scan_frequencies_reach_the_supplicant();
   held_age_is_taken_at_the_read(); held_list_leaves_out_long_unheard();
   p2p_mainline_coex_and_preemption();

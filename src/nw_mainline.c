@@ -56,7 +56,13 @@ static u64 eap_deadline;
 static bool eap_waiting;
 static bool external_eap_active;
 static unsigned external_eap_frames_seen;
-enum { NW_PMK_NONE = 0, NW_PMK_QUEUED = 1, NW_PMK_INFLIGHT = 2 };
+enum {
+  NW_PMK_NONE = 0,
+  NW_PMK_QUEUED = 1,
+  NW_PMK_INFLIGHT = 2,
+  NW_PMK_CLEAR_QUEUED = 3,
+  NW_PMK_CLEAR_INFLIGHT = 4,
+};
 static u8 pending_pmk[32];
 static u8 pending_pmk_bssid[ETH_ALEN];
 static unsigned pending_pmk_epoch;
@@ -527,7 +533,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
       }
       break;
     }
-    if (status.state == NW_STA_UP || eap_waiting) {
+    if (status.state == NW_STA_UP) {
       queue_disconnect_locked();
       clear_connection(NW_STA_IDLE); epoch++;
       sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
@@ -537,7 +543,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     }
     break;
   case NW_CONTROL_SET_OPERSTATE:
-    if (!result && (status.state == NW_STA_UP || eap_waiting)) {
+    if (!result && status.state == NW_STA_UP) {
       queue_disconnect_locked();
       clear_connection(NW_STA_IDLE); epoch++;
       sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
@@ -562,13 +568,15 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   case NW_CONTROL_REPORT_RESULT:
     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_REASON, &value) && value == NW_CONTROL_SET_PMK) {
       uint64_t cookie = 0;
-      bool matched = false, installed = false, aborted = false, requeued = false;
+      bool matched = false, installed = false, cleared = false, aborted = false, requeued = false;
       if (!nw_control_get_u64(view, NW_CONTROL_ATTR_COOKIE, &cookie) &&
           pending_pmk_state != NW_PMK_NONE && pending_pmk_rev == cookie) {
+        bool is_clear = pending_pmk_state == NW_PMK_CLEAR_QUEUED || pending_pmk_state == NW_PMK_CLEAR_INFLIGHT;
         matched = true;
         if (result == NW_CONTROL_OK) {
           clear_pending_pmk_locked();
-          installed = true;
+          if (is_clear) cleared = true;
+          else installed = true;
         } else if (result == NW_CONTROL_STALE || pending_pmk_retries >= NW_PMK_SEND_MAX_RETRIES) {
           bool notify_loss = status.state == NW_STA_UP || eap_waiting;
           clear_pending_pmk_locked();
@@ -577,17 +585,18 @@ static void event(unsigned operation, int result, const struct nw_control_view *
           sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
           aborted = notify_loss;
         } else {
-          pending_pmk_state = NW_PMK_QUEUED;
+          pending_pmk_state = is_clear ? NW_PMK_CLEAR_QUEUED : NW_PMK_QUEUED;
           requeued = true;
         }
       }
       lx_shared_spin_unlock(&boundary_lock);
       if (installed) lx_log(6, "wifi: supplicant installed 32-byte PMK (rev=%llu)", (unsigned long long)cookie);
+      else if (cleared) lx_log(6, "wifi: supplicant cleared PMK (rev=%llu)", (unsigned long long)cookie);
       else if (aborted) {
-        lx_log(4, "wifi: supplicant rejected PMK (rev=%llu status=%d); aborting 802.1X session", (unsigned long long)cookie, result);
+        lx_log(4, "wifi: supplicant rejected PMK op (rev=%llu status=%d); aborting 802.1X session", (unsigned long long)cookie, result);
         if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
       } else if (requeued) {
-        lx_log(4, "wifi: supplicant NACKed PMK (rev=%llu status=%d), retrying", (unsigned long long)cookie, result);
+        lx_log(4, "wifi: supplicant NACKed PMK op (rev=%llu status=%d), retrying", (unsigned long long)cookie, result);
       } else if (matched) {
         lx_log(4, "wifi: PMK NACK ignored (rev=%llu status=%d)", (unsigned long long)cookie, result);
       }
@@ -772,18 +781,23 @@ int nw_wifi_connect_enterprise(const u8 *ssid, size_t length, const u8 *address)
   lx_shared_spin_unlock(&boundary_lock); return 0;
 }
 int nw_wifi_set_pmk(const u8 *pmk, size_t length) {
-  if (!pmk || length != 32) return -EINVAL;
+  if ((length == 0 && pmk) || (length != 0 && (!pmk || length != 32))) return -EINVAL;
   lx_shared_spin_lock(&boundary_lock);
-  if (!pmk_state_valid_locked() || external_eap_frames_seen == 0) {
+  if (!pmk_state_valid_locked() || (length != 0 && external_eap_frames_seen == 0)) {
     lx_shared_spin_unlock(&boundary_lock);
     return -ENOTCONN;
   }
-  memcpy(pending_pmk, pmk, 32);
+  if (length == 0) {
+    memzero_explicit(pending_pmk, sizeof(pending_pmk));
+    pending_pmk_state = NW_PMK_CLEAR_QUEUED;
+  } else {
+    memcpy(pending_pmk, pmk, 32);
+    pending_pmk_state = NW_PMK_QUEUED;
+  }
   memcpy(pending_pmk_bssid, status.bssid, ETH_ALEN);
   pending_pmk_epoch = epoch;
   pending_pmk_rev = ++pmk_rev_seq;
   pending_pmk_sent_ms = 0;
-  pending_pmk_state = NW_PMK_QUEUED;
   pending_pmk_retries = 0;
   lx_shared_spin_unlock(&boundary_lock);
   return 0;
@@ -1280,7 +1294,8 @@ void nw_mainline_run(void) {
     if (!valid_pmk) {
       clear_pending_pmk_locked();
       dropped_stale_pmk = true;
-    } else if (pending_pmk_state == NW_PMK_INFLIGHT && now_pmk >= pending_pmk_sent_ms &&
+    } else if ((pending_pmk_state == NW_PMK_INFLIGHT || pending_pmk_state == NW_PMK_CLEAR_INFLIGHT) &&
+               now_pmk >= pending_pmk_sent_ms &&
                now_pmk - pending_pmk_sent_ms >= NW_PMK_ACK_TIMEOUT_MS) {
       if (pending_pmk_retries >= NW_PMK_SEND_MAX_RETRIES) {
         bool notify_loss = status.state == NW_STA_UP || eap_waiting;
@@ -1291,15 +1306,20 @@ void nw_mainline_run(void) {
         sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
         ack_timed_out = notify_loss;
       } else {
-        pending_pmk_state = NW_PMK_QUEUED;
+        pending_pmk_state = (pending_pmk_state == NW_PMK_CLEAR_INFLIGHT) ? NW_PMK_CLEAR_QUEUED : NW_PMK_QUEUED;
       }
     }
-    if (pending_pmk_state == NW_PMK_QUEUED) {
-      memcpy(pmk, pending_pmk, 32);
+    if (pending_pmk_state == NW_PMK_QUEUED || pending_pmk_state == NW_PMK_CLEAR_QUEUED) {
+      if (pending_pmk_state == NW_PMK_QUEUED) {
+        memcpy(pmk, pending_pmk, 32);
+        have_pmk = 1;
+      } else {
+        memset(pmk, 0, sizeof(pmk));
+        have_pmk = 2;
+      }
       memcpy(pmk_bssid, pending_pmk_bssid, ETH_ALEN);
       pmk_epoch = pending_pmk_epoch;
       pmk_rev = pending_pmk_rev;
-      have_pmk = 1;
     }
   }
   lx_shared_spin_unlock(&boundary_lock);
@@ -1309,10 +1329,14 @@ void nw_mainline_run(void) {
     if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
   }
   if (have_pmk) {
+    const bool is_clear = have_pmk == 2;
+    const u8 expected_queued = is_clear ? NW_PMK_CLEAR_QUEUED : NW_PMK_QUEUED;
+    const u8 next_inflight = is_clear ? NW_PMK_CLEAR_INFLIGHT : NW_PMK_INFLIGHT;
     u8 bytes[160]; struct nw_control_builder b;
     int send_rc = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), NW_CONTROL_SET_PMK, 0);
     if (!send_rc) {
-      send_rc = nw_control_put(&b, NW_CONTROL_ATTR_KEY, pmk, 32) ||
+      send_rc = (is_clear ? nw_control_put_u32(&b, NW_CONTROL_ATTR_KEY_FLAGS, NW_CONTROL_KEY_DELETE)
+                          : nw_control_put(&b, NW_CONTROL_ATTR_KEY, pmk, 32)) ||
                 nw_control_put(&b, NW_CONTROL_ATTR_BSSID, pmk_bssid, ETH_ALEN) ||
                 nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, pmk_rev);
       if (send_rc) send_rc = -EINVAL;
@@ -1323,11 +1347,11 @@ void nw_mainline_run(void) {
     bool pmk_queued = false, pmk_aborted = false;
     u8 retries_now = 0;
     lx_shared_spin_lock(&boundary_lock);
-    if (pending_pmk_state == NW_PMK_QUEUED && pending_pmk_epoch == pmk_epoch && pending_pmk_rev == pmk_rev) {
+    if (pending_pmk_state == expected_queued && pending_pmk_epoch == pmk_epoch && pending_pmk_rev == pmk_rev) {
       pending_pmk_retries++;
       retries_now = pending_pmk_retries;
       if (send_rc == NW_CONTROL_OK) {
-        pending_pmk_state = NW_PMK_INFLIGHT;
+        pending_pmk_state = next_inflight;
         pending_pmk_sent_ms = lx_now_ms();
         pmk_queued = true;
       } else if (send_rc == NW_CONTROL_STALE || send_rc == -EINVAL || pending_pmk_retries >= NW_PMK_SEND_MAX_RETRIES) {
@@ -1341,15 +1365,15 @@ void nw_mainline_run(void) {
     }
     lx_shared_spin_unlock(&boundary_lock);
     if (pmk_queued) {
-      lx_log(6, "wifi: queued 32-byte PMK to supplicant (rev=%llu attempt=%u/%u)",
-             (unsigned long long)pmk_rev, retries_now, NW_PMK_SEND_MAX_RETRIES);
+      lx_log(6, "wifi: queued PMK %s to supplicant (rev=%llu attempt=%u/%u)",
+             is_clear ? "clear" : "32-byte", (unsigned long long)pmk_rev, retries_now, NW_PMK_SEND_MAX_RETRIES);
     } else if (pmk_aborted) {
-      lx_log(4, "wifi: failed to enqueue PMK to supplicant (rev=%llu err=%d retries=%u); aborting 802.1X session",
-             (unsigned long long)pmk_rev, send_rc, retries_now);
+      lx_log(4, "wifi: failed to enqueue PMK %s to supplicant (rev=%llu err=%d retries=%u); aborting 802.1X session",
+             is_clear ? "clear" : "set", (unsigned long long)pmk_rev, send_rc, retries_now);
       if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_IEEE_802_1X_AUTH_FAILED);
     } else if (send_rc != NW_CONTROL_OK) {
-      lx_log(4, "wifi: PMK enqueue failed (rev=%llu err=%d), retry %u/%u",
-             (unsigned long long)pmk_rev, send_rc, retries_now, NW_PMK_SEND_MAX_RETRIES);
+      lx_log(4, "wifi: PMK %s enqueue failed (rev=%llu err=%d), retry %u/%u",
+             is_clear ? "clear" : "set", (unsigned long long)pmk_rev, send_rc, retries_now, NW_PMK_SEND_MAX_RETRIES);
     }
   }
   memzero_explicit(&pending, sizeof(pending));
@@ -1375,7 +1399,7 @@ static int nw_mainline_eap_tx_pending(void) {
 }
 static int nw_mainline_pmk_pending(void) {
   lx_shared_spin_lock(&boundary_lock);
-  bool pending = pending_pmk_state == NW_PMK_QUEUED;
+  bool pending = pending_pmk_state == NW_PMK_QUEUED || pending_pmk_state == NW_PMK_CLEAR_QUEUED;
   lx_shared_spin_unlock(&boundary_lock);
   return pending ? 1 : 0;
 }
@@ -1412,9 +1436,9 @@ void nw_mainline_shutdown(void) {
 unsigned nw_mainline_next_wait_ms(unsigned maximum) {
   u64 now = lx_now_ms();
   lx_shared_spin_lock(&boundary_lock);
-  if (p2p_preempt_reason != NW_ROC_END_NONE || pending_pmk_state == NW_PMK_QUEUED) { lx_shared_spin_unlock(&boundary_lock); return 0; }
+  if (p2p_preempt_reason != NW_ROC_END_NONE || pending_pmk_state == NW_PMK_QUEUED || pending_pmk_state == NW_PMK_CLEAR_QUEUED) { lx_shared_spin_unlock(&boundary_lock); return 0; }
   uint32_t wait = p2p_roc.state != NW_ROC_IDLE ? nw_roc_next_wait_ms(&p2p_roc, now) : UINT32_MAX;
-  if (pending_pmk_state == NW_PMK_INFLIGHT) {
+  if (pending_pmk_state == NW_PMK_INFLIGHT || pending_pmk_state == NW_PMK_CLEAR_INFLIGHT) {
     u64 deadline = pending_pmk_sent_ms + NW_PMK_ACK_TIMEOUT_MS;
     u64 rem = deadline > now ? deadline - now : 0;
     if (rem < wait) wait = (uint32_t)rem;
