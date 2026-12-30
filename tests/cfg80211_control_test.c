@@ -8,18 +8,25 @@
 
 static u64 ticks;
 static unsigned allocations, frees, opens, stops, auths, assocs, keys, ports, port_revokes, eapols, observed;
-static int stub_external_eap, stub_port_can_auth = 1, stub_port_commit = 1, stub_revoke_rc;
+static int stub_external_eap, stub_port_can_auth = 1, stub_port_commit = 1, stub_port_is_auth = 1, stub_revoke_rc;
+static uint64_t stub_last_pmk_cookie;
 static unsigned stub_forced_teardowns, stub_eap_frames_noted;
 int nw_wifi_external_eap_active(void) { return stub_external_eap; }
 void nw_mainline_note_external_eap_frame(void) { stub_eap_frames_noted++; }
-int nw_mainline_can_authorize_port(const uint8_t *bssid, unsigned *epoch_out) {
+int nw_mainline_can_authorize_port(const uint8_t *bssid, uint64_t pmk_cookie, unsigned *epoch_out) {
   (void)bssid;
+  stub_last_pmk_cookie = pmk_cookie;
   if (epoch_out) *epoch_out = 7;
   return stub_port_can_auth;
 }
-int nw_mainline_commit_port_auth(const uint8_t *bssid, unsigned expected_epoch) {
+int nw_mainline_commit_port_auth(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch) {
   (void)bssid; (void)expected_epoch;
+  stub_last_pmk_cookie = pmk_cookie;
   return stub_port_commit;
+}
+int nw_mainline_port_is_authorized(const uint8_t *bssid, uint64_t pmk_cookie, unsigned expected_epoch) {
+  (void)bssid; (void)pmk_cookie; (void)expected_epoch;
+  return stub_port_is_auth;
 }
 void nw_mainline_force_port_teardown(void) { stub_forced_teardowns++; }
 static unsigned reply_sequence;
@@ -303,6 +310,12 @@ int main(void) {
   begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1);
   assert(exchange() == NW_CONTROL_STALE && ports == 3 && port_revokes == 2 && stub_forced_teardowns == 1);
   stub_port_commit = 1; stub_revoke_rc = 0;
+  /* Post-commit revocation (P2-02): RPC must revoke lower port and return NW_CONTROL_STALE (never OK). */
+  stub_port_is_auth = 0;
+  begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1);
+  nw_control_put_u64(&request, NW_CONTROL_ATTR_COOKIE, 42);
+  assert(exchange() == NW_CONTROL_STALE && ports == 4 && port_revokes == 3 && stub_last_pmk_cookie == 42);
+  stub_port_is_auth = 1;
   /* External-EAP TX_EAPOL must allow EAPOL-Key (type 3) and reject EAP-Packet (type 0). */
   stub_external_eap = 1;
   begin(NW_CONTROL_TX_EAPOL); nw_control_put(&request, NW_CONTROL_ATTR_BSSID, ap, ETH_ALEN);
@@ -348,7 +361,7 @@ int main(void) {
   u64 previous = generation; assert(!nw_cfg80211_begin_attempt() && generation > previous && opens == 2 && stops == 1);
   assert(!__netif_subqueue_stopped(dev, 0) && !netif_carrier_ok(dev));
   begin(NW_CONTROL_SET_PORT); nw_control_reply_state(&request, previous, 0);
-  nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 3);
+  nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 4);
   assert(!nw_cfg80211_set_power(0) && stops == 2 && !netif_running(dev));
   begin(NW_CONTROL_INFO); assert(exchange() == NW_CONTROL_OK && opens == 2 && registrations == 1);
   begin(NW_CONTROL_AUTHENTICATE); bss_attributes(); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTH_TYPE, 0);

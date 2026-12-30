@@ -342,9 +342,11 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
     }
     const u8 *peer = primary->ieee80211_ptr->u.client.connected_addr;
     unsigned auth_epoch = 0;
+    uint64_t pmk_cookie = 0;
     if (value) {
       if (!is_valid_ether_addr(peer)) return NW_CONTROL_NOT_READY;
-      int port_check = nw_mainline_can_authorize_port(peer, &auth_epoch);
+      if (nw_control_get_u64(request, NW_CONTROL_ATTR_COOKIE, &pmk_cookie) != 0) pmk_cookie = 0;
+      int port_check = nw_mainline_can_authorize_port(peer, pmk_cookie, &auth_epoch);
       if (port_check == 2) return NW_CONTROL_OK;
       if (port_check != 1) return NW_CONTROL_STALE;
     }
@@ -355,8 +357,8 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
     struct station_parameters parameters = { .listen_interval = -1, .support_p2p_ps = -1,
       .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = value ? BIT(NL80211_STA_FLAG_AUTHORIZED) : 0 };
     int result = rdev_change_station(rdev, primary, peer, &parameters);
-    if (!result && value && !nw_mainline_commit_port_auth(peer, auth_epoch)) {
-      /* Connection identity or PMK auth generation changed while rdev_change_station() ran: revoke immediately. */
+    if (!result && value && !nw_mainline_commit_port_auth(peer, pmk_cookie, auth_epoch)) {
+      /* Connection identity or PMK cookie/gen changed while rdev_change_station() ran: revoke immediately. */
       struct station_parameters revoke = { .listen_interval = -1, .support_p2p_ps = -1,
         .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = 0 };
       int revoke_rc = rdev_change_station(rdev, primary, peer, &revoke);
@@ -374,8 +376,16 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
       if (result)
         lx_log(3, "wifi: SET_PORT(0) lower revoke failed (%d); forcing local port close", result);
       if (observer.event) observer.event(NW_CONTROL_SET_PORT, 0, request);
-    } else if (!result && observer.event) {
-      observer.event(NW_CONTROL_SET_PORT, value, request);
+    } else if (!result) {
+      if (observer.event) observer.event(NW_CONTROL_SET_PORT, value, request);
+      if (!nw_mainline_port_is_authorized(peer, pmk_cookie, auth_epoch)) {
+        /* Committed port was revoked before notification completed: revoke lower port and report STALE. */
+        struct station_parameters revoke = { .listen_interval = -1, .support_p2p_ps = -1,
+          .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = 0 };
+        if (rdev_change_station(rdev, primary, peer, &revoke))
+          nw_mainline_force_port_teardown();
+        return NW_CONTROL_STALE;
+      }
     }
     return common_error(result);
   }

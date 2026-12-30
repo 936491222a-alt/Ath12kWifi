@@ -622,6 +622,11 @@ static void *kernel(void *unused)
       uint32_t value; assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, &value));
       if (value) {
         assert(open_network ? (!ptk_installs && !gtk_installs) : (ptk_installs == 1 && gtk_installs >= 1));
+        if (external_eap_mode || external_eap_clear_mode) {
+          uint64_t pmk_cookie = 0;
+          assert(!nw_control_get_u64(&request, NW_CONTROL_ATTR_COOKIE, &pmk_cookie));
+          assert(pmk_cookie == (external_eap_clear_mode ? 3ULL : 1ULL));
+        }
         authorized++;
       } else if (external_eap_mode || external_eap_clear_mode) {
         assert(authorized > 0);

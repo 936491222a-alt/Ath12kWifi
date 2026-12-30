@@ -329,11 +329,21 @@ static int sheng_port(void *priv, int authorized)
   if (driver && !authorized &&
       (is_zero_ether_addr(driver->bssid) || (driver->external_eap && !driver->port_authorized)))
     return 0;
-  int rc = sheng_u32(priv, NW_CONTROL_SET_PORT, NW_CONTROL_ATTR_AUTHORIZED, !!authorized);
-  if (driver) {
-    if (!rc) driver->port_authorized = !!authorized;
-    else if (!authorized) driver->port_authorized = 0;
+  int rc;
+  if (driver && driver->external_eap && authorized) {
+    if (!driver->pmk_set || driver->last_pmk_cookie == 0)
+      return -1;
+    u8 bytes[128]; struct nw_control_builder b; struct nw_control_view reply;
+    if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_SET_PORT)) return -1;
+    if (nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTHORIZED, 1) ||
+        nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, driver->last_pmk_cookie))
+      return sheng_invalid(&b);
+    rc = sheng_rpc(driver, &b, &reply);
+  } else {
+    rc = sheng_u32(priv, NW_CONTROL_SET_PORT, NW_CONTROL_ATTR_AUTHORIZED, !!authorized);
   }
+  if (driver && !rc)
+    driver->port_authorized = !!authorized;
   return rc;
 }
 static int sheng_operstate(void *priv, int state)
